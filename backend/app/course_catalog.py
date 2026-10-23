@@ -10,7 +10,9 @@ CATALOG_DIR = Path(__file__).resolve().parents[2] / "data" / "courses"
 
 
 def seed_courses() -> list[str]:
-    from backend.app.database import CourseRow, SessionLocal, UserRow
+    from backend.app.database import CourseRow, ReportRow, SessionLocal, UserRow
+    from backend.app.services.assessment import is_compiler_progress
+    from backend.app.services.compiler_migration import migrate_analysis
 
     loaded = []
     with SessionLocal() as db:
@@ -30,6 +32,18 @@ def seed_courses() -> list[str]:
             row.assignment_name = catalog["assignment_name"]
             row.assignment_requirements = catalog["assignment_requirements"]
             row.assignment_spec = catalog["assignment_spec"]
+            if is_compiler_progress(catalog["assignment_spec"]):
+                for report in db.scalars(select(ReportRow).where(ReportRow.course_id == row.id, ReportRow.source_analysis_id.is_(None))):
+                    if isinstance(report.result, dict) and report.result.get("stage_assessments"):
+                        report.result = migrate_analysis(report.result, catalog["assignment_spec"], course_name=row.name,
+                            previous_spec=report.assignment_spec or {}, previous_stage=report.stage_id,
+                            previous_requirements=report.assignment_requirements)
+                    report.assignment_spec = catalog["assignment_spec"]
+                    # Uploads store trimmed text; don't rewrite a snapshot for whitespace alone.
+                    if report.assignment_requirements.strip() != catalog["assignment_requirements"].strip():
+                        report.assignment_requirements = catalog["assignment_requirements"]
+                    report.assignment_name = catalog["assignment_name"]
+                    report.stage_id = "all"
             loaded.append(row.id)
         db.commit()
     return loaded

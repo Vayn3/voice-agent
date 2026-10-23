@@ -13,6 +13,15 @@ export type SessionSummary = {
   course_id?: string | null;
   student_user_id?: string | null;
   student_name: string;
+  student_number?: string;
+  batch_id?: string | null;
+  source_analysis_id?: string | null;
+  save_markdown?: boolean;
+  round_state?: string | null;
+  markdown_path?: string | null;
+  markdown_error?: string | null;
+  deletion_pending?: boolean;
+  deletion_error?: string | null;
   course_name: string;
   assignment_name: string;
   assignment_requirements: string;
@@ -25,6 +34,15 @@ export type SessionSummary = {
   voice_qa_summary_ready: boolean;
   final_score?: number | null;
   final_assessment_status?: string | null;
+  analysis_progress?: {
+    phase: "preparing" | "reviewing" | "synthesizing";
+    completed_files?: number;
+    total_files: number;
+    completed_chunks?: number;
+    total_chunks?: number;
+    elapsed_seconds: number;
+    last_file?: string;
+  } | null;
 };
 
 export type AnalysisResponse = {
@@ -33,6 +51,14 @@ export type AnalysisResponse = {
 };
 
 export type AnalysisResult = {
+  voice_transcript?: VoiceMessage[];
+  _voice_error?: string;
+  interview_policy_updated?: boolean;
+  interview_policy?: { plan_version?: number; max_follow_ups_per_question?: number };
+  previous_interviews?: { final_assessment?: FinalAssessment; voice_qa_summary?: string }[];
+  stage_progress?: StageProgress;
+  grading_policy?: { version: number; mode: string };
+  legacy_evaluation?: { result?: { final_assessment?: FinalAssessment } };
   stage_assessments?: StageAssessment[];
   preliminary_assignment_score?: number | null;
   scoring_scope?: string;
@@ -51,7 +77,33 @@ export type AnalysisResult = {
   _meta?: Record<string, unknown>;
 };
 
+export type VoiceMessage = { role: "teacher" | "student" | "system"; text: string; created_at?: string };
+
+export type AnalysisBatch = {
+  id: string;
+  course_id: string;
+  created_at: string;
+  items: { student_name: string; student_number: string; session_id: string | null; error: string | null; session: SessionSummary | null }[];
+};
+
+export type AnalysisDeletionPreview = {
+  id: string;
+  student_name: string;
+  original_filename: string;
+  interview_count: number;
+  qa_record_count: number;
+};
+
 export type QuestionPlanItem = {
+  choice_evaluation?: "knowledge" | "reasoning";
+  interview_focus?: string;
+  report_context?: { task_title?: string; source_refs?: string[]; observation?: string; evidence_basis?: string };
+  question_type?: "open" | "choice";
+  options?: string[];
+  correct_option?: string | null;
+  stage_name?: string;
+  guidance_choices?: { question: string; options: string[]; correct_option: string }[];
+  task_id?: string;
   stage_id?: string;
   category?: string;
   required?: boolean;
@@ -123,6 +175,9 @@ export type VoiceQASummary = {
 };
 
 export type AssignmentSpec = {
+  evaluation_mode?: string;
+  submission_mode?: string;
+  grading?: { anchors: number[]; basic_threshold: number };
   stages?: { id: string; name: string; tasks: { id: string; title: string; requirement: string; optional: boolean }[]; oral_focus: string[] }[];
   grading_origin?: string;
 };
@@ -139,7 +194,21 @@ export type StageAssessment = {
   }[];
 };
 
+export type StageProgress = {
+  stage_index: number;
+  stage_id: string;
+  stage_name: string;
+  baseline_score: number;
+  score_ceiling: number;
+  note: string;
+};
+
 export type FinalAssessment = {
+  assistance_summary?: { independent_main_answers: number; guidance_answers: number; correct_choices: number };
+  grading_mode?: string;
+  stage_progress?: StageProgress;
+  theory?: ScoreComponent;
+  code_familiarity?: ScoreComponent;
   summary: string;
   final_score: number | null;
   status: string;
@@ -157,5 +226,7 @@ export type FinalAssessment = {
 };
 
 export type ScoreComponent = {
-  score: number; weight: number; weighted_points: number; rationale: string; evidence: string[];
+  adjustment?: number;
+  assessment_status?: "assessed" | "not_assessed";
+  score: number | null; weight: number; weighted_points: number; rationale: string; evidence: string[];
 };

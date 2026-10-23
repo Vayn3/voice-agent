@@ -1,0 +1,11 @@
+name: voiceTA
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - nodejs=22
+  - mysql=8.4.2
+  - poppler
+  - pip:
+      - -r requirements-web.txt

@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.orm import Session
 
 from backend.app.database import (
     CourseEnrollmentRow,
+    AnalysisBatchRow,
     CourseRow,
     QARecordRow,
     ReportRow,
@@ -16,6 +18,19 @@ from backend.app.database import (
     hash_password,
 )
 from backend.app.models import AnalysisStatus, Course, QARecord, ReportSession, UserOut, UserRole
+from backend.app.services.evaluation_lifecycle import EvaluationUnavailable
+
+
+def _ordered_reports(db: Session, *filters, limit: int | None = None) -> list[ReportRow]:
+    """Sort only narrow IDs: sorting full JSON results can exhaust MySQL's sort buffer."""
+    query = select(ReportRow.id).where(*filters).order_by(ReportRow.created_at.desc(), ReportRow.id.desc())
+    if limit is not None:
+        query = query.limit(limit)
+    ids = db.scalars(query).all()
+    if not ids:
+        return []
+    rows = {row.id: row for row in db.scalars(select(ReportRow).where(ReportRow.id.in_(ids)))}
+    return [rows[report_id] for report_id in ids if report_id in rows]
 
 
 class MySQLStore:
@@ -25,12 +40,21 @@ class MySQLStore:
 
     def add(self, session: ReportSession) -> ReportSession:
         with SessionLocal() as db:
+            if session.source_analysis_id:
+                source = db.scalar(select(ReportRow).where(ReportRow.id == session.source_analysis_id).with_for_update())
+                if source is None or (source.result or {}).get("_deletion_pending"):
+                    raise EvaluationUnavailable("原作业分析已删除或正在删除")
             db.add(
                 ReportRow(
                     id=session.id,
                     course_id=session.course_id,
                     student_user_id=session.student_user_id,
                     student_name=session.student_name,
+                    student_number=session.student_number,
+                    batch_id=session.batch_id,
+                    source_analysis_id=session.source_analysis_id,
+                    save_markdown=session.save_markdown,
+                    round_state=session.round_state,
                     course_name=session.course_name,
                     assignment_name=session.assignment_name,
                     assignment_requirements=session.assignment_requirements,
@@ -55,44 +79,151 @@ class MySQLStore:
 
     def list(self) -> list[ReportSession]:
         with SessionLocal() as db:
-            rows = db.scalars(select(ReportRow).order_by(ReportRow.created_at.desc())).all()
+            rows = _ordered_reports(db, ReportRow.source_analysis_id.is_(None))
             return [_report_from_row(row) for row in rows]
 
     def list_by_course(self, course_id: str) -> list[ReportSession]:
         with SessionLocal() as db:
-            rows = db.scalars(
-                select(ReportRow)
-                .where(ReportRow.course_id == course_id)
-                .order_by(ReportRow.created_at.desc())
-            ).all()
+            rows = _ordered_reports(db, ReportRow.course_id == course_id, ReportRow.source_analysis_id.is_(None))
             return [_report_from_row(row) for row in _latest_rows_by_student(rows)]
 
     def latest_for_student_course(self, student_user_id: str, course_id: str) -> ReportSession | None:
         with SessionLocal() as db:
-            row = db.scalar(
-                select(ReportRow)
-                .where(ReportRow.course_id == course_id)
-                .where(ReportRow.student_user_id == student_user_id)
-                .order_by(ReportRow.created_at.desc())
-                .limit(1)
-            )
+            rows = _ordered_reports(db, ReportRow.course_id == course_id,
+                                    ReportRow.student_user_id == student_user_id, ReportRow.source_analysis_id.is_(None), limit=1)
+            row = rows[0] if rows else None
             return _report_from_row(row) if row else None
 
     def list_student_submissions(self, student_user_id: str, course_id: str) -> list[ReportSession]:
         with SessionLocal() as db:
-            rows = db.scalars(select(ReportRow).where(
-                ReportRow.course_id == course_id, ReportRow.student_user_id == student_user_id
-            ).order_by(ReportRow.created_at.desc())).all()
+            rows = _ordered_reports(db, ReportRow.course_id == course_id,
+                                    ReportRow.student_user_id == student_user_id, ReportRow.source_analysis_id.is_(None))
             return [_report_from_row(row) for row in rows]
 
     def mark_processing(self, session_id: str) -> None:
         self._update_status(session_id, AnalysisStatus.processing, error=None)
+
+    def list_interviews(self, source_id: str) -> list[ReportSession]:
+        with SessionLocal() as db:
+            return [_report_from_row(row) for row in _ordered_reports(db, ReportRow.source_analysis_id == source_id)]
+
+    def claim_interview(self, session_id: str) -> bool:
+        with SessionLocal() as db:
+            interview = db.get(ReportRow, session_id)
+            if not interview:
+                return False
+            source = db.scalar(select(ReportRow).where(ReportRow.id == (interview.source_analysis_id or session_id)).with_for_update())
+            if source is None or (source.result or {}).get("_deletion_pending"):
+                return False
+            changed = db.execute(update(ReportRow).where(ReportRow.id == session_id, ReportRow.round_state == "ready")
+                                 .values(round_state="running"))
+            db.commit()
+            return changed.rowcount == 1
+
+    def patch_evaluation(self, session_id: str, result_patch: dict | None = None, **fields) -> ReportSession | None:
+        with SessionLocal() as db:
+            row = db.scalar(select(ReportRow).where(ReportRow.id == session_id).with_for_update())
+            if row is None:
+                return None
+            if result_patch is not None:
+                row.result = {**(row.result or {}), **result_patch}
+            for name, value in fields.items():
+                if name not in {"save_markdown", "round_state"}:
+                    raise ValueError("Unsupported evaluation field")
+                setattr(row, name, value)
+            db.commit()
+            return _report_from_row(row)
+
+    def add_batch(self, batch_id: str, course_id: str, items: list[dict]) -> None:
+        with SessionLocal() as db:
+            db.add(AnalysisBatchRow(id=batch_id, course_id=course_id, items=items))
+            db.commit()
+
+    def update_batch_items(self, batch_id: str, items: list[dict]) -> None:
+        with SessionLocal() as db:
+            row = db.get(AnalysisBatchRow, batch_id)
+            if row is None:
+                return
+            ids = [item["session_id"] for item in items if item.get("session_id")]
+            existing = set(db.scalars(select(ReportRow.id).where(ReportRow.id.in_(ids)))) if ids else set()
+            row.items = [item for item in items if not item.get("session_id") or item["session_id"] in existing]
+            db.commit()
+
+    def count_family_qa(self, ids: list[str]) -> int:
+        with SessionLocal() as db:
+            return db.scalar(select(func.count(QARecordRow.id)).where(QARecordRow.report_id.in_(ids))) or 0
+
+    def has_external_material_references(self, ids: list[str], paths: list[Path]) -> bool:
+        with SessionLocal() as db:
+            for stored, files, markdown_path in db.execute(select(ReportRow.stored_path, ReportRow.submission_files,
+                        ReportRow.result["_markdown_export"]["path"].as_string()).where(ReportRow.id.not_in(ids))):
+                references = [stored, *((item.get("stored_path")) for item in files or [])]
+                references.append(markdown_path)
+                for value in filter(None, references):
+                    referenced = Path(value).resolve()
+                    if any(referenced == path.resolve() or referenced.is_relative_to(path.resolve()) for path in paths):
+                        return True
+        return False
+
+    def prepare_analysis_deletion(self, session_id: str) -> None:
+        with SessionLocal() as db:
+            row = db.scalar(select(ReportRow).where(ReportRow.id == session_id).with_for_update())
+            if row is None:
+                raise EvaluationUnavailable("分析已删除")
+            busy = db.scalar(select(ReportRow.id).where(
+                (ReportRow.id == session_id) | (ReportRow.source_analysis_id == session_id),
+                ReportRow.round_state.in_(["running", "summarizing"])).limit(1))
+            if busy:
+                raise EvaluationUnavailable("正在问答或生成评分，请结束后再删除")
+            row.result = {**(row.result or {}), "_deletion_pending": True}
+            db.commit()
+
+    def finish_analysis_deletion(self, session_id: str) -> None:
+        with SessionLocal() as db:
+            source = db.scalar(select(ReportRow).where(ReportRow.id == session_id).with_for_update())
+            if source is None:
+                return
+            if not (source.result or {}).get("_deletion_pending"):
+                raise ValueError("分析尚未准备删除")
+            ids = list(db.scalars(select(ReportRow.id).where(
+                (ReportRow.id == session_id) | (ReportRow.source_analysis_id == session_id))))
+            db.execute(delete(QARecordRow).where(QARecordRow.report_id.in_(ids)))
+            db.execute(delete(ReportRow).where(ReportRow.id.in_(ids)))
+            for batch in db.scalars(select(AnalysisBatchRow).with_for_update()):
+                remaining = [item for item in batch.items if item.get("session_id") not in ids]
+                if len(remaining) != len(batch.items):
+                    if remaining:
+                        batch.items = remaining
+                    else:
+                        db.delete(batch)
+            db.commit()
+
+    def get_batch(self, batch_id: str) -> dict | None:
+        with SessionLocal() as db:
+            row = db.get(AnalysisBatchRow, batch_id)
+            return dict(id=row.id, course_id=row.course_id, created_at=row.created_at, items=row.items) if row else None
+
+    def recover_evaluations(self) -> list[str]:
+        with SessionLocal() as db:
+            db.execute(update(ReportRow).where(ReportRow.round_state.in_(["running", "summarizing"])).values(round_state="interrupted"))
+            ids = list(db.scalars(select(ReportRow.id).where(ReportRow.source_analysis_id.is_(None),
+                                  ReportRow.status.in_([AnalysisStatus.pending, AnalysisStatus.processing]))))
+            db.commit()
+            return ids
 
     def mark_completed(self, session_id: str, result: dict) -> None:
         self._update_status(session_id, AnalysisStatus.completed, result=result, error=None)
 
     def mark_failed(self, session_id: str, error: str) -> None:
         self._update_status(session_id, AnalysisStatus.failed, error=error)
+
+    def update_analysis_progress(self, session_id: str, progress: dict) -> None:
+        with SessionLocal() as db:
+            row = db.get(ReportRow, session_id)
+            if row is None or row.status != AnalysisStatus.processing:
+                return
+            row.result = {**(row.result or {}), "_analysis_progress": progress}
+            db.commit()
 
     def update_result(self, session_id: str, result: dict) -> ReportSession | None:
         with SessionLocal() as db:
@@ -146,11 +277,7 @@ class MySQLStore:
 
     def course_stats(self, course_id: str) -> dict[str, int]:
         with SessionLocal() as db:
-            report_rows = db.scalars(
-                select(ReportRow)
-                .where(ReportRow.course_id == course_id)
-                .order_by(ReportRow.created_at.desc())
-            ).all()
+            report_rows = _ordered_reports(db, ReportRow.course_id == course_id, ReportRow.source_analysis_id.is_(None))
             rows = _latest_rows_by_student(report_rows)
             student_keys = {
                 row.student_user_id or row.student_name.strip()
@@ -316,6 +443,11 @@ def _report_from_row(row: ReportRow) -> ReportSession:
         course_id=row.course_id,
         student_user_id=row.student_user_id,
         student_name=row.student_name,
+        student_number=row.student_number or "",
+        batch_id=row.batch_id,
+        source_analysis_id=row.source_analysis_id,
+        save_markdown=bool(row.save_markdown),
+        round_state=row.round_state,
         course_name=row.course_name,
         assignment_name=row.assignment_name,
         assignment_requirements=row.assignment_requirements,
@@ -334,7 +466,7 @@ def _report_from_row(row: ReportRow) -> ReportSession:
 def _latest_rows_by_student(rows: list[ReportRow]) -> list[ReportRow]:
     latest: dict[str, ReportRow] = {}
     for row in rows:
-        key = f"{row.student_user_id or row.student_name.strip() or row.id}:{row.stage_id or 'all'}"
+        key = f"{row.student_user_id or row.student_number or row.student_name.strip() or row.id}:{row.stage_id or 'all'}"
         if key not in latest:
             latest[key] = row
     return list(latest.values())

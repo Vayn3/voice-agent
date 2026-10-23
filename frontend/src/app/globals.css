@@ -585,15 +585,91 @@ code {
   margin-top: 16px;
 }
 
-.voice-log {
-  display: grid;
+.voice-follow-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
+}
+
+.voice-follow-controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-follow-controls input {
+  width: auto;
+  margin: 0;
+}
+
+.voice-log {
   max-height: 360px;
+  max-height: min(360px, 55dvh);
+  min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 12px;
   background: #f8faf9;
+}
+
+.voice-log-content {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.voice-log-end {
+  height: 1px;
+  scroll-margin-block: 12px;
+}
+
+.check-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.check-label input {
+  width: auto;
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.evaluation-library, .evaluation-detail {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+.evaluation-library p, .evaluation-detail p { overflow-wrap: anywhere; }
+.batch-upload, .saved-analysis { border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+.batch-upload > summary, .saved-analysis > summary { cursor: pointer; font-weight: 600; }
+.batch-student-list, .analysis-library-list { display: grid; gap: 16px; }
+.batch-student { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 16px; border: 1px solid var(--line); border-radius: 6px; }
+.batch-student legend { padding: 0 6px; }
+.batch-file-list { padding-left: 20px; margin: 0; }
+.batch-file-list li { margin: 6px 0; overflow-wrap: anywhere; }
+.batch-file-list button { margin-left: 8px; padding: 3px 8px; }
+.analysis-library-item h3 { margin-bottom: 8px; }
+.danger-button { color: #a22c32; border-color: #e4b5b8; }
+.primary-button.danger-button { background: #a22c32; color: #fff; border-color: #a22c32; }
+.danger-button:disabled { opacity: .6; cursor: not-allowed; }
+.analysis-delete-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 24px; color: var(--text); }
+.analysis-delete-dialog::backdrop { background: rgb(24 32 31 / 45%); }
+.analysis-delete-dialog p { line-height: 1.7; overflow-wrap: anywhere; margin-top: 16px; }
+.evaluation-archive { margin-top: 16px; }
+.archive-path { margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.analysis-json { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
+.evaluation-library .message, .evaluation-detail .message { margin: 0; }
+
+@media (max-width: 600px) {
+  .batch-student .grid, .evaluation-filters { grid-template-columns: 1fr; }
+  .topbar nav { flex-wrap: wrap; justify-content: flex-end; }
 }
 
 .voice-line {

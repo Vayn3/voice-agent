@@ -1,5 +1,8 @@
 import type {
   AnalysisResponse,
+  AnalysisBatch,
+  AnalysisDeletionPreview,
+  SessionSummary,
   ConfigCheck,
   CourseDetail,
   CourseSummary,
@@ -22,7 +25,8 @@ export function voiceQAWebSocketUrl(sessionId: string): string {
 async function parseResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(payload?.detail || payload?.message || "请求失败");
+    throw new Error(payload?.detail || payload?.message ||
+      (response.status >= 500 ? `后端接口处理失败（HTTP ${response.status}），请稍后重试。` : `请求失败（HTTP ${response.status}）`));
   }
   return payload as T;
 }
@@ -191,4 +195,52 @@ export async function createVoiceQASummary(sessionId: string): Promise<VoiceQASu
     method: "POST"
   });
   return parseResponse<VoiceQASummary>(response);
+}
+
+export async function listAnalyses(): Promise<SessionSummary[]> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions`, { cache: "no-store" }));
+}
+
+export async function previewAnalysisDeletion(sessionId: string): Promise<AnalysisDeletionPreview> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${sessionId}/deletion-preview`, { cache: "no-store" }));
+}
+
+export async function deleteAnalysis(sessionId: string): Promise<{ deleted: boolean; interview_count: number; qa_record_count: number }> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${sessionId}`, { method: "DELETE" }));
+}
+
+export async function createBatchAnalyses(courseId: string, form: FormData): Promise<AnalysisBatch> {
+  return parseResponse(await fetch(`${API_BASE}/api/courses/${courseId}/batch-analyses`, { method: "POST", body: form }));
+}
+
+export async function getAnalysisBatch(batchId: string): Promise<AnalysisBatch> {
+  return parseResponse(await fetch(`${API_BASE}/api/analysis-batches/${batchId}`, { cache: "no-store" }));
+}
+
+export async function listInterviews(analysisId: string): Promise<SessionSummary[]> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${analysisId}/interviews`, { cache: "no-store" }));
+}
+
+export async function createInterview(analysisId: string, saveMarkdown: boolean): Promise<AnalysisResponse> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${analysisId}/interviews`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ save_markdown: saveMarkdown })
+  }));
+}
+
+export async function retryAnalysis(analysisId: string): Promise<AnalysisResponse> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${analysisId}/retry-analysis`, { method: "POST" }));
+}
+
+export async function setArchivePreference(sessionId: string, enabled: boolean): Promise<SessionSummary> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${sessionId}/archive-preference`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled })
+  }));
+}
+
+export async function saveEvaluationMarkdown(sessionId: string): Promise<SessionSummary> {
+  return parseResponse(await fetch(`${API_BASE}/api/sessions/${sessionId}/markdown`, { method: "POST" }));
+}
+
+export function evaluationMarkdownUrl(sessionId: string): string {
+  return `${API_BASE}/api/sessions/${sessionId}/markdown`;
 }

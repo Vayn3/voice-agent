@@ -49,6 +49,11 @@ class ReportSession(BaseModel):
     course_id: str | None = None
     student_user_id: str | None = None
     student_name: str
+    student_number: str = ""
+    batch_id: str | None = None
+    source_analysis_id: str | None = None
+    save_markdown: bool = False
+    round_state: str | None = None
     course_name: str
     assignment_name: str
     assignment_requirements: str = ""
@@ -68,6 +73,15 @@ class SessionSummary(BaseModel):
     course_id: str | None = None
     student_user_id: str | None = None
     student_name: str
+    student_number: str = ""
+    batch_id: str | None = None
+    source_analysis_id: str | None = None
+    save_markdown: bool = False
+    round_state: str | None = None
+    markdown_path: str | None = None
+    markdown_error: str | None = None
+    deletion_pending: bool = False
+    deletion_error: str | None = None
     course_name: str
     assignment_name: str
     assignment_requirements: str = ""
@@ -80,6 +94,7 @@ class SessionSummary(BaseModel):
     voice_qa_summary_ready: bool = False
     final_score: float | None = None
     final_assessment_status: str | None = None
+    analysis_progress: dict[str, Any] | None = None
 
 
 class AnalysisResponse(BaseModel):
@@ -92,6 +107,20 @@ class VoiceQASummaryResponse(BaseModel):
     qa_records: list["QARecord"]
     summary: str
     assessment: dict[str, Any] = Field(default_factory=dict)
+
+
+class BatchStudentInput(BaseModel):
+    student_name: str = Field(min_length=1, max_length=64)
+    student_number: str = Field(default="", max_length=64)
+    file_indices: list[int] = Field(min_length=1, max_length=200)
+
+
+class InterviewCreate(BaseModel):
+    save_markdown: bool | None = None
+
+
+class ArchivePreference(BaseModel):
+    enabled: bool
 
 
 class SystemConfigIn(BaseModel):

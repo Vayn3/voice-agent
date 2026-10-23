@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { RequireRole } from "@/app/RequireRole";
 import { CourseRequirements, FinalScore, LabAssessment } from "@/app/LabAssessment";
 import { createCourse, getCourse, getSession, listCourses, listQARecords } from "@/lib/api";
@@ -309,6 +310,7 @@ function ReportPreview({ report }: { report: AnalysisResponse | null }) {
   const questionStrategy = [
     "按问题优先级依次提问，一次只提出一个问题，等待学生回答后再进入下一步。",
     maxFollowUps !== null ? `回答不充分时，每个问题最多追问 ${maxFollowUps} 次。` : "",
+    result?.coverage_threshold?.follow_ups_count_as_main === false ? "每阶段5–6个逻辑主问题，每题围绕学生回答互动2–3轮；延伸交流不占主问题名额。" : "",
     highPriorityRequired === true ? "高优先级问题需要覆盖完成后，再判断是否可以结束问答。" : "",
     doneRule ? `结束判断：${doneRule}` : ""
   ].filter(Boolean);
@@ -325,6 +327,7 @@ function ReportPreview({ report }: { report: AnalysisResponse | null }) {
   return (
     <div className="summary-preview">
       <h3>{report.session.student_name} 的报告</h3>
+      <Link className="primary-button" href={`/evaluations/${report.session.id}`}>复用此分析，进入独立问答与归档</Link>
       <div className="report-overview">
         <div className="brief-item">
           <strong>状态：</strong>{result?.voice_qa_summary ? "已完成问答总结" : "报告已分析"}
@@ -376,6 +379,7 @@ function ReportPreview({ report }: { report: AnalysisResponse | null }) {
                     <strong>{item.question || `问题 ${index + 1}`}</strong>
                     {item.priority && <span className="priority">{item.priority}</span>}
                   </header>
+                  {item.question_type === "choice" && item.options?.map((option, index) => <p key={index}>{String.fromCharCode(65 + index)}. {option}</p>)}
                   {item.focus && <p><strong>关注点：</strong>{item.focus}</p>}
                   {item.follow_up_when_insufficient?.length ? (
                     <p><strong>回答不足时追问：</strong>{item.follow_up_when_insufficient.join("；")}</p>

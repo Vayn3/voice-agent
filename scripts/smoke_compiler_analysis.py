@@ -48,7 +48,7 @@ int main(void) { puts("TODO: manual DFA scanner"); return 0; }
         print("Live sample: reviewing .l + .c + Word using configured models", flush=True)
         analysis = analyze_report_file(file_path=report, student_name="系统验收样例（非学生）", course_name=catalog["name"],
                 assignment_name=catalog["assignment_name"], assignment_requirements=catalog["assignment_requirements"],
-                config=config, submission_files=manifest, assignment_spec=catalog["assignment_spec"], stage_id="lab1")
+                config=config, submission_files=manifest, assignment_spec=catalog["assignment_spec"], stage_id="all")
         print(json.dumps({"reviewed_files":analysis["_meta"]["reviewed_files"], "chunks":analysis["_meta"]["review_chunks"],
               "tasks":[dict(task=t["task_id"],status=t["status"],score=t["score"]) for s in analysis["stage_assessments"] for t in s["tasks"]]}, ensure_ascii=False), flush=True)
         records = []
@@ -62,6 +62,9 @@ int main(void) { puts("TODO: manual DFA scanner"); return 0; }
             }
             records.append(dict(id=f"acceptance_record_{index}", question=q["question"], answer=answers.get(q["category"], answers["implementation"])))
         print("Live sample: checking structured summary and score with simulated answers", flush=True)
+        checkpoint = ROOT / "outputs" / "compiler-live-analysis.json"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8")
         assessment = summarize_voice_qa(file_path=report, student_name="系统验收样例（非学生）", course_name=catalog["name"],
                 assignment_name=catalog["assignment_name"], assignment_requirements=catalog["assignment_requirements"],
                 report_analysis=analysis, qa_records=records, config=config)

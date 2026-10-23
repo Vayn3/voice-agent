@@ -9,6 +9,7 @@ from typing import Any
 import pymysql
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -77,6 +78,11 @@ class ReportRow(Base):
     course_id: Mapped[str | None] = mapped_column(ForeignKey("courses.id"), nullable=True, index=True)
     student_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     student_name: Mapped[str] = mapped_column(String(64))
+    student_number: Mapped[str] = mapped_column(String(64), default="")
+    batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    source_analysis_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    save_markdown: Mapped[bool] = mapped_column(Boolean, default=False)
+    round_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
     course_name: Mapped[str] = mapped_column(String(120))
     assignment_name: Mapped[str] = mapped_column(String(160))
     assignment_requirements: Mapped[str] = mapped_column(Text, default="")
@@ -105,6 +111,15 @@ class QARecordRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
     report: Mapped[ReportRow] = relationship(back_populates="qa_records")
+
+
+class AnalysisBatchRow(Base):
+    __tablename__ = "analysis_batches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    course_id: Mapped[str] = mapped_column(ForeignKey("courses.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
 
 
 def _server_url() -> str:
@@ -141,6 +156,11 @@ def _ensure_database_exists() -> None:
 
 def _ensure_compatible_schema() -> None:
     statements = [
+        ("reports", "student_number", "ALTER TABLE reports ADD COLUMN student_number VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("reports", "batch_id", "ALTER TABLE reports ADD COLUMN batch_id VARCHAR(32) NULL, ADD INDEX ix_reports_batch_id (batch_id)"),
+        ("reports", "source_analysis_id", "ALTER TABLE reports ADD COLUMN source_analysis_id VARCHAR(32) NULL, ADD INDEX ix_reports_source_analysis_id (source_analysis_id)"),
+        ("reports", "save_markdown", "ALTER TABLE reports ADD COLUMN save_markdown BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("reports", "round_state", "ALTER TABLE reports ADD COLUMN round_state VARCHAR(20) NULL"),
         ("courses", "assignment_spec", "ALTER TABLE courses ADD COLUMN assignment_spec JSON NULL"),
         ("reports", "stage_id", "ALTER TABLE reports ADD COLUMN stage_id VARCHAR(32) NOT NULL DEFAULT 'all'"),
         ("reports", "submission_files", "ALTER TABLE reports ADD COLUMN submission_files JSON NULL"),
@@ -218,4 +238,4 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def count_reports_for_course(db: Session, course_id: str) -> int:
-    return db.scalar(select(func.count(ReportRow.id)).where(ReportRow.course_id == course_id)) or 0
+    return db.scalar(select(func.count(ReportRow.id)).where(ReportRow.course_id == course_id, ReportRow.source_analysis_id.is_(None))) or 0

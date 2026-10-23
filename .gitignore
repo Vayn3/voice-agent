@@ -6,11 +6,17 @@ data/config.json
 data/business.json
 data/mysql/
 data/mysql.log
+data/backups/
+data/student-evaluations/
+outputs/compiler-live-analysis.json
 logs/
 .codex/
 frontend/.next/
 frontend/node_modules/
 frontend/*.tsbuildinfo
+examples/compiler-lab1/build/
+tmp/
+output/
 outputs/compiler-taskbook-original.txt
 outputs/compiler-live-acceptance.json
 outputs/compiler-course-teacher.png

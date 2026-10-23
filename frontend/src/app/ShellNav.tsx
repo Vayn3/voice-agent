@@ -36,9 +36,12 @@ export function ShellNav() {
       </Link>
       <nav>
         {user && !isHome ? (
+          <>
+          <Link className="nav-button" href="/evaluations">批量分析与评价</Link>
           <button className="nav-button" type="button" onClick={handleLogout}>
             注销
           </button>
+          </>
         ) : (
           <>
             <Link href="/register">注册</Link>

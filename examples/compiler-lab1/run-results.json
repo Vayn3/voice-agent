@@ -1,0 +1,84 @@
+{
+  "platform": "macOS-14.5-arm64-arm-64bit",
+  "commands": [
+    [
+      "flex",
+      "-o",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/build/lex.yy.c",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/lex.l"
+    ],
+    [
+      "clang",
+      "-Wall",
+      "-Wextra",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/build/lex.yy.c",
+      "-o",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/build/flex-lexer"
+    ],
+    [
+      "clang",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/manual.c",
+      "-o",
+      "/Users/Shared/yjsgh/voice-agent/examples/compiler-lab1/build/manual-lexer"
+    ]
+  ],
+  "cases": [
+    {
+      "name": "keyword_boundary",
+      "input": "if ifx _a a1 12 @\n",
+      "expected": "(KW,if)\n(ID,ifx)\n(ID,_a)\n(ID,a1)\n(INT,12)\n(ERROR,@)\n",
+      "outputs": {
+        "flex-lexer": "(KW,if)\n(ID,ifx)\n(ID,_a)\n(ID,a1)\n(INT,12)\n(ERROR,@)\n",
+        "manual-lexer": "(KW,if)\n(ID,ifx)\n(ID,_a)\n(ID,a1)\n(INT,12)\n(ERROR,@)\n"
+      },
+      "passed": true
+    },
+    {
+      "name": "longest_operator",
+      "input": "a<=12; b++;\n",
+      "expected": "(ID,a)\n(OP,<=)\n(INT,12)\n(SEP,;)\n(ID,b)\n(OP,++)\n(SEP,;)\n",
+      "outputs": {
+        "flex-lexer": "(ID,a)\n(OP,<=)\n(INT,12)\n(SEP,;)\n(ID,b)\n(OP,++)\n(SEP,;)\n",
+        "manual-lexer": "(ID,a)\n(OP,<=)\n(INT,12)\n(SEP,;)\n(ID,b)\n(OP,++)\n(SEP,;)\n"
+      },
+      "passed": true
+    },
+    {
+      "name": "error_recovery_eof",
+      "input": "@if",
+      "expected": "(ERROR,@)\n(KW,if)\n",
+      "outputs": {
+        "flex-lexer": "(ERROR,@)\n(KW,if)\n",
+        "manual-lexer": "(ERROR,@)\n(KW,if)\n"
+      },
+      "passed": true
+    },
+    {
+      "name": "empty",
+      "input": " \n\t",
+      "expected": "",
+      "outputs": {
+        "flex-lexer": "",
+        "manual-lexer": ""
+      },
+      "passed": true
+    },
+    {
+      "name": "simple_program",
+      "input": "int a=12; if(a>=3){a-=1;}",
+      "expected": "(KW,int)\n(ID,a)\n(OP,=)\n(INT,12)\n(SEP,;)\n(KW,if)\n(SEP,()\n(ID,a)\n(OP,>=)\n(INT,3)\n(SEP,))\n(SEP,{)\n(ID,a)\n(OP,-=)\n(INT,1)\n(SEP,;)\n(SEP,})\n",
+      "outputs": {
+        "flex-lexer": "(KW,int)\n(ID,a)\n(OP,=)\n(INT,12)\n(SEP,;)\n(KW,if)\n(SEP,()\n(ID,a)\n(OP,>=)\n(INT,3)\n(SEP,))\n(SEP,{)\n(ID,a)\n(OP,-=)\n(INT,1)\n(SEP,;)\n(SEP,})\n",
+        "manual-lexer": "(KW,int)\n(ID,a)\n(OP,=)\n(INT,12)\n(SEP,;)\n(KW,if)\n(SEP,()\n(ID,a)\n(OP,>=)\n(INT,3)\n(SEP,))\n(SEP,{)\n(ID,a)\n(OP,-=)\n(INT,1)\n(SEP,;)\n(SEP,})\n"
+      },
+      "passed": true
+    }
+  ],
+  "manual_long_token": "(ERROR,token-too-long)\n(KW,if)\n",
+  "passed": true,
+  "scope": "Lab1 scanner sample only; not a complete compiler"
+}

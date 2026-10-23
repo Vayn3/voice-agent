@@ -85,6 +85,7 @@ function StudentWorkspace({ currentUser }: { currentUser: User }) {
           await refreshCourses(payload.session.course_id || selectedCourseId);
         } else if (payload.session.status === "failed") {
           setStatus(`分析失败：${payload.session.error || "未知错误"}`);
+          await refreshCourses(payload.session.course_id || selectedCourseId);
         } else {
           setStatus(payload.session.status === "processing" ? "正在分析报告" : "等待分析");
         }
@@ -101,8 +102,11 @@ function StudentWorkspace({ currentUser }: { currentUser: User }) {
       const payload = await listStudentCourses(currentUser.id);
       setItems(payload);
       setSelectedCourseId((current) => nextSelectedId || current || payload[0]?.course.id || "");
-    } catch {
-      setMessage("后端服务未连接，请确认 FastAPI 已启动。");
+      setMessage("");
+    } catch (error) {
+      setMessage(error instanceof TypeError
+        ? "课程列表请求失败，请稍后重试。"
+        : error instanceof Error ? `课程列表加载失败：${error.message}` : "课程列表加载失败，请稍后重试。");
     }
   }
 
@@ -341,7 +345,7 @@ function StudentCourseDetail({
   const hasSubmitted = Boolean(activeSubmission);
   const isPendingOrProcessing =
     activeSubmission?.status === "pending" || activeSubmission?.status === "processing" || isAnalyzing;
-  const isAnalyzed = activeSubmission?.status === "completed" && (!activeSubmission.voice_qa_summary_ready || activeSubmission.final_assessment_status === "insufficient_qa");
+  const isAnalyzed = activeSubmission?.status === "completed" && !isPendingOrProcessing;
   const isSummarized = Boolean(activeSubmission?.voice_qa_summary_ready);
   const canUpload = !hasSubmitted || activeSubmission?.status === "failed" || detailMode === "upload";
 
@@ -363,32 +367,25 @@ function StudentCourseDetail({
         </div>
       </div>
 
-      {submissions.length ? <label>阶段提交历史（每次提交独立保留）
+      {submissions.length ? <label>提交版本历史（每次提交独立保留）
         <select value={activeSessionId} onChange={event => onSelectSubmission(event.currentTarget.value)}>
           {submissions.map(item => <option value={item.id} key={item.id}>
-            {selectedCourse.assignment_spec?.stages?.find(stage => stage.id === item.stage_id)?.name || "全部阶段"} · {item.original_filename} · {studentSubmissionStatus(item)} · {new Date(item.created_at).toLocaleString()}
+            {selectedCourse.assignment_spec?.stages?.find(stage => stage.id === item.stage_id)?.name || "当前项目版本"} · {item.original_filename} · {studentSubmissionStatus(item)} · {new Date(item.created_at).toLocaleString()}
           </option>)}
         </select>
       </label> : null}
       {activeSubmission?.error && <p className="message error">{activeSubmission.error}</p>}
-      {detailMode === "overview" && <LabAssessment result={activeResult} />}
-
       <div className="student-action-row">
-        {hasSubmitted && !isPendingOrProcessing && <button className="secondary-button" type="button" onClick={onEnterUpload}>提交其他阶段 / 新版本</button>}
+        {hasSubmitted && !isPendingOrProcessing && <button className="secondary-button" type="button" onClick={onEnterUpload}>提交新版本</button>}
         {!hasSubmitted && (
           <button className="primary-button" type="button" onClick={onEnterUpload}>
             提交报告
           </button>
         )}
         {isAnalyzed && activeSessionId && (
-          <>
-            <Link className="primary-button" href={`/student/qa/${activeSessionId}`}>
-              进入问答界面
-            </Link>
-            <button className="secondary-button" type="button" onClick={onEnterUpload}>
-              重新上传
-            </button>
-          </>
+          <Link className="primary-button" href={`/student/qa/${activeSessionId}`}>
+            {isSummarized ? "再次进入语音问答" : "进入问答界面"}
+          </Link>
         )}
         {isSummarized && (
           <>
@@ -418,20 +415,34 @@ function StudentCourseDetail({
         )}
       </div>
 
+      {isAnalyzed && <p className="hint">分析完成后可多次进入语音问答，无需重新上传。历史记录保留；新题单每轮重新开始，按本轮独立回答与提示后回答更新评分。</p>}
+      {detailMode === "overview" && <LabAssessment result={activeResult} />}
+
       {isPendingOrProcessing && detailMode === "overview" && (
-        <div className="message">报告正在上传或分析中，完成后会出现后续操作按钮。</div>
+        <div className="message" role="status" aria-live="polite">
+          {activeSubmission?.analysis_progress ? <>
+            <strong>{activeSubmission.analysis_progress.phase === "synthesizing"
+              ? "文件审查已完成，正在综合判断四阶段完成度并生成答辩问题。"
+              : activeSubmission.analysis_progress.phase === "preparing"
+                ? "文件已接收，正在读取源码与文档。"
+                : "文件已接收，正在审查源码与文档。"}</strong>
+            <div>{activeSubmission.analysis_progress.completed_files === undefined
+              ? `本次共有 ${activeSubmission.analysis_progress.total_files} 个可读文件`
+              : `已审查 ${activeSubmission.analysis_progress.completed_files}/${activeSubmission.analysis_progress.total_files} 个文件`}
+              {activeSubmission.analysis_progress.total_chunks
+                ? `（${activeSubmission.analysis_progress.completed_chunks}/${activeSubmission.analysis_progress.total_chunks} 个内容块）` : ""}
+              · 已用时 {Math.floor(activeSubmission.analysis_progress.elapsed_seconds / 60)} 分 {activeSubmission.analysis_progress.elapsed_seconds % 60} 秒</div>
+            {activeSubmission.analysis_progress.last_file && <div>最近完成审查：{activeSubmission.analysis_progress.last_file}</div>}
+          </> : "文件正在上传或分析。项目文件较多时需要更长时间，请勿重复提交。"}
+          <div className="hint">完成后会出现问答入口。自动生成的词法/语法器也会审查，文件越多、源码越长，耗时越长。</div>
+        </div>
       )}
 
       {canUpload && (
         <form className="form student-upload-form" onSubmit={onSubmit}>
           <input name="student_name" type="hidden" value={currentUser.display_name} />
-          <label>本次提交与评分范围
-            <select name="stage_id" defaultValue="all">
-              <option value="all">全部实验与课设阶段（联合提交）</option>
-              {selectedCourse.assignment_spec?.stages?.map(stage => <option key={stage.id} value={stage.id}>{stage.name}</option>)}
-            </select>
-            <small>阶段提交只评价本阶段；综合评分请选择全部阶段，并提交各阶段源码、测试和报告。</small>
-          </label>
+          <input name="stage_id" type="hidden" value="all" />
+          <p className="hint">提交当前版本的完整源码、测试和报告即可，系统自动识别编译器已完成的阶段，无需选择阶段或重复提交基础实验。</p>
           <label className="dropzone">
             <input
               name="submission_files"
