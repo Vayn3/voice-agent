@@ -35,6 +35,7 @@ export function ShellNav() {
         <strong>课程报告智能助教</strong>
       </Link>
       <nav>
+        <Link className="nav-button" href="/demo">课程演示</Link>
         {user && !isHome ? (
           <>
           <Link className="nav-button" href="/evaluations">批量分析与评价</Link>

@@ -1,8 +1,10 @@
 __pycache__/
+.DS_Store
 *.py[cod]
 .env
 data/uploads/
 data/config.json
+data/course-demo.json
 data/business.json
 data/mysql/
 data/mysql.log

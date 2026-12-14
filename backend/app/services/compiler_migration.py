@@ -5,6 +5,7 @@ from copy import deepcopy
 
 from backend.app.services.assessment import Question, compiler_coverage_threshold, compiler_question_plan, validate_analysis
 from backend.app.services.prompt_templates import build_voice_prompt
+from backend.app.services.report_interview import PLAN_VERSION, plan_fingerprint, reduce_saved_report_plan, simplify_saved_plan
 
 MIGRATION_NOTES = ["已按四阶段映射旧审查，未重新调用模型；旧版未审查的内容仍标为证据不足。",
                    "当前只按已实现进度和有限答辩评价；原评分与原审查意见完整保存在历史评价中。"]
@@ -23,8 +24,27 @@ def migrate_analysis(original: dict, spec: dict, *, course_name: str, previous_s
                     final_assessment=deepcopy(original["final_assessment"]),
                     voice_qa_summary=original.get("voice_qa_summary", "")))
                 updated["interview_policy_updated"] = True
-            updated["question_plan"] = compiler_question_plan(updated, spec)
-            updated["interview_policy"] = spec["interview"]
+            previous_version = original.get("interview_policy", {}).get("plan_version")
+            retained = None
+            if spec["interview"].get("plan_version") == PLAN_VERSION:
+                if previous_version in {9, 10}:
+                    retained = reduce_saved_report_plan(original)
+                if retained is None and previous_version in {6, 7, 8, 9, 10}:
+                    retained = simplify_saved_plan(original)
+            updated["question_plan"] = retained if retained is not None else compiler_question_plan(updated, spec)
+            if retained is not None:
+                ids = {q["id"] for q in retained}
+                generation = deepcopy(original.get("_interview_plan_generation", {}))
+                if generation.get("manual_curated_ids"):
+                    generation["previous_manual_curated_ids"] = generation.pop("manual_curated_ids")
+                for key in ("rejected_question_ids",):
+                    if key in generation:
+                        generation[key] = [qid for qid in generation[key] if qid in ids]
+                generation.update(version=PLAN_VERSION, status="simplified", source_plan_version=original["interview_policy"]["plan_version"],
+                    source_fingerprint=plan_fingerprint(retained),
+                    removed_question_ids=[q["id"] for q in original["question_plan"] if q["id"] not in ids])
+                updated["_interview_plan_generation"] = generation
+            updated["interview_policy"] = deepcopy(spec["interview"])
             updated["coverage_threshold"] = compiler_coverage_threshold(updated["question_plan"], spec)
             updated["voice_qa_prompt"] = build_voice_prompt(updated, course_name)
             if updated.get("legacy_evaluation"):

@@ -31,12 +31,20 @@ def rubric_stages(stages: list[dict]) -> list[dict]:
 
 
 def coaching_evidence(question: dict, analysis: dict) -> str:
+    if question.get("classroom_context"):
+        return compact_json(pick(question["classroom_context"],
+            ("chapter", "chapter_title", "source_file", "pages", "reference_answer", "hint")))
     context = question.get("report_context")
     if context:
         if question.get("interview_focus") == "ai_reflection":
             # Personal judgment, tool use and verification habits are the topic;
             # register/algorithm details distract the coach into a technical quiz.
             return compact_json(pick(context, ("task_title", "evidence_basis", "source_refs")))
+        if question.get("learning_goal"):
+            facts = pick(context, ("task_title", "task_status", "evidence_basis", "strengths", "weaknesses"))
+            facts["learning_goal"] = question["learning_goal"]
+            facts["method"] = (context.get("implementation_details") or context.get("report_summary", ""))[:600]
+            return compact_json(facts)
         # The observation repeats one of these fields; caution is already a rule.
         facts = pick(context, ("task_title", "task_status", "evidence_basis", "source_refs",
                                "strengths", "weaknesses", "tests"))
@@ -78,7 +86,7 @@ def summary_context(analysis: dict, records: list[dict]) -> dict:
     if coverage:
         assignment["file_coverage"] = coverage
     catalog = [pick(q, ("id", "stage_id", "task_id", "category", "required", "question_type", "choice_evaluation",
-                        "interview_focus", "question", "options", "correct_option")) for q in analysis.get("question_plan", [])]
+                        "interview_focus", "learning_goal", "classroom_context", "question", "options", "correct_option")) for q in analysis.get("question_plan", [])]
     events = {event.get("record_id"): event for event in analysis.get("interview_evidence", []) if event.get("record_id")}
     answers = []
     for record in records:

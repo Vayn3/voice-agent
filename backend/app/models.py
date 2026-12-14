@@ -117,6 +117,7 @@ class BatchStudentInput(BaseModel):
 
 class InterviewCreate(BaseModel):
     save_markdown: bool | None = None
+    scripted_demo: bool = False
 
 
 class ArchivePreference(BaseModel):

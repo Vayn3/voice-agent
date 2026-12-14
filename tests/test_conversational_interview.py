@@ -16,11 +16,102 @@ PLAN = [dict(id="lex", stage_id="phase1", task_id="p1-lexer", stage_name="阶段
 
 
 def reply(level="clear", support="none"):
-    return CoachingReply(feedback="你提到了记号，抓住了识别输入这一点。", question="如果换一个变量名，输出的哪部分会变化？",
+    return CoachingReply(feedback="先识别记号这一点已经说清楚了。", question="如果换一个变量名，输出的哪部分会变化？",
                          understanding=level, support=support)
 
 
 class ConversationalInterviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_method_explanation_can_receive_feedback_without_another_question(self):
+        coach=DialogueCoach(SystemConfigIn(dashscope_api_key='test-only'))
+        question=dict(PLAN[0],learning_goal='先把每个词认清楚。')
+        payload=dict(feedback='你说清楚了先认词再交给后面处理的顺序。',question='',understanding='clear',support='none')
+        response=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+        with patch.object(coach.client.chat.completions,'create',AsyncMock(return_value=response)):
+            result=await coach.respond(question=question,history=[dict(role='user',content='我先把每个词认出来，再交给后面看它们的关系')],evidence='',interactions=0,must_advance=False)
+        await coach.close()
+        self.assertEqual(result.source,'model')
+        self.assertEqual(result.question,'')
+        lesson=ConversationalInterview([question],SimpleNamespace(respond=AsyncMock(return_value=result)),
+            dict(interview_policy=dict(min_dialogue_rounds=0,max_dialogue_rounds=2)))
+        lesson.start()
+        self.assertIsNone(await lesson.answer_interactively('我先把每个词认出来，再交给后面看它们的关系'))
+        self.assertEqual(lesson.follow_up_questions_asked,0)
+
+    async def test_plain_learning_stops_after_two_guiding_rounds_when_student_is_unsure(self):
+        from test_compiler_progress import SPEC,submission
+        from backend.app.services.assessment import validate_analysis
+        analysis=validate_analysis(submission(1),SPEC,'all')
+        coach=SimpleNamespace(respond=AsyncMock(return_value=reply('unclear','hint')))
+        lesson=ConversationalInterview(analysis['question_plan'][:1],coach,analysis)
+        lesson.start()
+        self.assertIsNotNone(await lesson.answer_interactively('我不知道'))
+        self.assertIsNotNone(await lesson.answer_interactively('我不太会'))
+        self.assertIsNone(await lesson.answer_interactively('还是不清楚'))
+        self.assertEqual(lesson.main_questions_asked,1)
+        self.assertEqual(lesson.follow_up_questions_asked,2)
+        self.assertEqual(lesson.progress()['max_dialogue_rounds'],2)
+
+    async def test_a_choice_still_needs_a_simple_reason(self):
+        from test_compiler_progress import SPEC,submission
+        from backend.app.services.assessment import validate_analysis
+        analysis=validate_analysis(submission(2),SPEC,'all')
+        question=next(q for q in analysis['question_plan'] if q['question_type']=='choice')
+        question=dict(question, reflection_follow_up=None)
+        coach=SimpleNamespace(respond=AsyncMock(return_value=reply()))
+        lesson=ConversationalInterview([question],coach,analysis)
+        lesson.start()
+        self.assertIsNotNone(await lesson.answer_interactively('选A'))
+        self.assertIsNone(await lesson.answer_interactively('因为我想先用最简单的例子把每步的作用想清楚'))
+        self.assertEqual(lesson.follow_up_questions_asked,1)
+
+    async def test_method_learning_rejects_code_details_even_inside_feedback(self):
+        from backend.app.services.method_questions import CODE_DETAIL
+        coach=DialogueCoach(SystemConfigIn(dashscope_api_key='test-only'))
+        question=dict(PLAN[0],learning_goal='先认出每个词，再看它们怎么组合。')
+        bad=reply().model_dump(exclude={'source'})
+        bad['feedback']='你还需要回想结构体字段怎样传给下一个函数。'
+        response=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(bad)))])
+        with patch.object(coach.client.chat.completions,'create',AsyncMock(return_value=response)):
+            result=await coach.respond(question=question,history=[dict(role='user',content='这里我不太清楚')],evidence='',interactions=0,must_advance=False)
+        await coach.close()
+        self.assertEqual(result.source,'fallback')
+        self.assertFalse(CODE_DETAIL.search(result.feedback+result.question))
+
+    async def test_two_completed_stages_end_after_two_clear_mains_without_forced_followups(self):
+        from test_compiler_progress import SPEC,submission
+        from backend.app.services.assessment import validate_analysis,component_record_ids
+        analysis=validate_analysis(submission(2),SPEC,'all')
+        coach=SimpleNamespace(respond=AsyncMock(return_value=reply()))
+        lesson=ConversationalInterview(analysis['question_plan'],coach,analysis)
+        lesson.start()
+        answer = '我先用自己的样例核对处理结果，再修改不符合预期的部分'
+        self.assertIsNotNone(await lesson.answer_interactively(answer))
+        self.assertIn('最后一个问题', await lesson.answer_interactively(answer))
+        self.assertIsNone(await lesson.answer_interactively('我不清楚。'))
+        self.assertEqual(lesson.main_questions_asked,2)
+        self.assertEqual(lesson.follow_up_questions_asked,1)
+        self.assertEqual(lesson.index,2)
+        self.assertEqual({e['stage_id'] for e in lesson.answer_events},{'phase1','phase2'})
+        reflections=[e for e in lesson.answer_events if e['category']=='ai_experience']
+        self.assertEqual(len(reflections),1)
+        self.assertEqual(reflections[0]['kind'],'dialogue')
+        self.assertIn(analysis['question_plan'][-1]['reflection_follow_up'], reflections[0]['question'])
+        self.assertEqual(reflections[0]['answer'], '我不清楚。')
+        self.assertEqual(reflections[0]['question_id'],analysis['question_plan'][-1]['id'])
+        self.assertEqual(coach.respond.await_count, 2)
+        records=[dict(id=f'r{i}',question=e['question'],answer=e['answer']) for i,e in enumerate(lesson.answer_events)]
+        analysis['interview_evidence']=[dict(e,record_id=r['id']) for e,r in zip(lesson.answer_events,records)]
+        self.assertEqual(component_record_ids(analysis,lesson.plan,records,{},'reflection'),{records[-1]['id']})
+
+    async def test_skipping_last_main_does_not_invent_a_reflection_answer(self):
+        coach=SimpleNamespace(respond=AsyncMock(return_value=reply()))
+        lesson=ConversationalInterview([dict(PLAN[0],reflection_follow_up='你如何核对AI建议？')],coach,{})
+        lesson.start()
+        self.assertIsNone(await lesson.answer_interactively('跳过'))
+        self.assertEqual(lesson.main_questions_asked,1)
+        self.assertEqual(lesson.follow_up_questions_asked,0)
+        self.assertFalse(any(e['category']=='ai_experience' for e in lesson.answer_events))
+
     async def test_report_choice_does_not_grade_a_students_personal_design_as_wrong(self):
         question=dict(PLAN[0],question_type='choice',choice_evaluation='reasoning',
             options=['先补正常输入验证','先补错误输入验证'],correct_option=None,
@@ -52,7 +143,7 @@ class ConversationalInterviewTests(unittest.IsolatedAsyncioTestCase):
         lesson=ConversationalInterview(PLAN,coach,{})
         lesson.start()
         first=await lesson.answer_interactively("先把输入中的名字和数字识别成记号")
-        self.assertIn("你提到了记号",first)
+        self.assertIn("先识别记号",first)
         self.assertEqual(lesson.main_questions_asked,1)
         second=await lesson.answer_interactively("换一个变量名只会改变对应的名字文本")
         self.assertTrue(second)
@@ -152,8 +243,10 @@ class ConversationalInterviewTests(unittest.IsolatedAsyncioTestCase):
         def event(code,payload):return dict(message_type="SERVER_FULL_RESPONSE",event=code,payload_msg=payload)
         responses=[]
         for index in range(3):
-            responses.extend([event(350,dict(tts_type="chat_tts_text",reply_id=str(index))),event(359,dict(reply_id=str(index))),
-                              event(451,dict(results=[dict(text="我理解先从输入中识别名字和数字")])),event(459,{})])
+            responses.extend([event(350,dict(tts_type="chat_tts_text",reply_id=str(index))),event(359,dict(reply_id=str(index)))])
+            if index==0:
+                responses.extend([event(451,dict(results=[dict(text='让我想一下')])),event(459,{})])
+            responses.extend([event(451,dict(results=[dict(text="我理解先从输入中识别名字和数字")])),event(459,{})])
         responses.extend([event(350,dict(tts_type="chat_tts_text",reply_id="end")),event(359,dict(reply_id="end"))])
         provider=SimpleNamespace(connect=AsyncMock(),say_hello=AsyncMock(),speak_text=AsyncMock(),send_audio=AsyncMock(),
             receive=AsyncMock(side_effect=responses),finish_session=AsyncMock(),finish_connection=AsyncMock(),close=AsyncMock())
@@ -169,9 +262,12 @@ class ConversationalInterviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved.call_args.args[1]["voice_interview"]["plan_version"],4)
         self.assertEqual(saved.call_args.args[1]["voice_interview"]["main_questions_asked"],1)
         self.assertEqual(saved.call_args.args[1]["voice_interview"]["follow_up_questions_asked"],2)
-        self.assertTrue(all("你提到了记号" in call.args[0] for call in provider.speak_text.call_args_list))
+        self.assertTrue(all("先识别记号" in call.args[0] for call in provider.speak_text.call_args_list))
         self.assertEqual(len(saved.call_args.args[1]["interview_evidence"]),3)
         self.assertTrue(any(call.args[0]["type"]=="thinking" for call in ws.send_json.call_args_list))
+        self.assertTrue(any(call.args[0]["type"]=="listening" for call in ws.send_json.call_args_list))
+        self.assertFalse(any('让我想一下'==e['answer'] for e in saved.call_args.args[1]['interview_evidence']))
+        self.assertEqual(coach.respond.await_count,3)
         coach.close.assert_awaited_once()
 
 

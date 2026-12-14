@@ -83,10 +83,10 @@ export function EvaluationWorkspace({ analysisId, showStudentCourses = false }: 
       </> : <>
         <div className="brief-item"><strong>作业完成进度：</strong>{analysis.result?.stage_progress?.stage_name || analysis.result?.report_brief?.topic || "已完成分析"}
           {analysis.result?.stage_progress && <> · 进度基准 {analysis.result.stage_progress.baseline_score} 分</>}
-          <p className="hint">本轮 {analysis.result?.question_plan?.length || 0} 个主问题，以报告亮点、设计取舍、不足和改进为主，穿插少量相关原理与 AI 反思。选择题与开放题约各半，每题交流 2–3 轮，直接复用已保存分析。</p>
+          <p className="hint">新一轮 {analysis.result?.question_plan?.filter(q => q.interview_focus !== "classroom_check").length || 0} 道作业主问题，开始前另抽1道课件课堂题。每个已确认完成的阶段1题，用白话聊方法，找出还不明白的地方；讲清楚就换题，需要帮助时最多延伸2轮，AI反思融入末题。直接复用已保存分析。</p>
           {analysis.result?.question_plan?.some(q => q.report_context) && <details className="report-interview-focus"><summary>查看本次围绕报告的答辩重点</summary>
-            <p className="hint">报告声明但尚未验证的设计会用于核实理解，不直接认定已实现。</p>
-            {analysis.result.question_plan.map((q, index) => <article className="brief-item" key={q.id || index}>
+            <p className="hint">报告声明不直接认定已实现，也不据此扩展到后续阶段。最后一题的延伸中会交流AI使用与独立验证。</p>
+            {analysis.result.question_plan.filter(q => q.interview_focus !== "classroom_check").map((q, index) => <article className="brief-item" key={q.id || index}>
               <strong>{index + 1}. {q.focus} · {q.question_type === "choice" ? q.choice_evaluation === "reasoning" ? "选择思路并说明理由" : "选择题" : "开放题"}</strong>
               <p>{q.question}</p>{q.options?.map((option, i) => <p key={i}>{String.fromCharCode(65 + i)}. {option}</p>)}
               {q.evidence_hint && <p className="hint">报告依据：{q.evidence_hint}</p>}

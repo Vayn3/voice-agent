@@ -43,6 +43,8 @@ class Question(BaseModel):
     stage_id: str = ""
     stage_name: str = ""
     category: str = "implementation"
+    learning_goal: str = ""
+    reflection_follow_up: str | None = None
     required: bool = True
     priority: Literal["high", "medium", "low"] = "high"
     focus: str
@@ -53,6 +55,7 @@ class Question(BaseModel):
     correct_option: Literal["A", "B", "C", "D"] | None = None
     interview_focus: str = ""
     report_context: dict = Field(default_factory=dict)
+    classroom_context: dict = Field(default_factory=dict)
     follow_up_when_insufficient: list[str] = Field(default_factory=list)
     guidance_choices: list[GuidanceChoice] = Field(default_factory=list, max_length=3)
     sufficient_answer_criteria: list[str] = Field(default_factory=list)
@@ -158,7 +161,7 @@ def explicitly_unknown(answer: str) -> bool:
 def compiler_question_plan(analysis: dict, spec: dict) -> list[dict]:
     if spec.get("interview", {}).get("plan_version", 0) >= 6:
         from backend.app.services.report_interview import build_report_plan
-        return build_report_plan(analysis)
+        return build_report_plan(analysis, plan_version=spec["interview"]["plan_version"])
     from backend.app.services.compiler_questions import BANK, ai_question, main_question, question_pool, supplementary_questions
     plan = []
     active = [stage for stage in analysis["stage_assessments"] if any(
@@ -208,12 +211,43 @@ def render_main(question: dict) -> str:
 
 
 def compiler_coverage_threshold(plan: list[dict], spec: dict) -> dict:
+    if spec.get("interview", {}).get("plan_version", 0) >= 10:
+        count = 1 if spec["interview"]["plan_version"] >= 11 else 2
+        report_plan = [q for q in plan if q.get("interview_focus") != "classroom_check"]
+        return dict(required_high_priority_completed=True, max_main_questions=len(report_plan),
+            main_questions_per_stage_min=count, main_questions_per_stage_max=count,
+            main_questions_by_stage={sid: sum(q.get("stage_id") == sid for q in report_plan)
+                for sid in dict.fromkeys(q.get("stage_id") for q in report_plan) if sid},
+            classroom_questions=1, classroom_counts_as_stage_main=False,
+            global_reflection_questions=0, reflection_in_follow_up=True,
+            max_follow_ups_per_question=2, min_dialogue_rounds=0, follow_ups_count_as_main=False,
+            done_rule=f"先随机问1道课件课堂题，再按已确认阶段各问{count}道作业主问题；课堂题独立记录，不占阶段题数。讲清楚就换题，需要时最多延伸2轮；AI反思融入末题。")
+    if spec.get("interview", {}).get("plan_version", 0) >= 9:
+        return dict(required_high_priority_completed=True, max_main_questions=len(plan),
+            main_questions_per_stage_min=2, main_questions_per_stage_max=3,
+            main_questions_by_stage={sid: sum(q.get("stage_id") == sid for q in plan)
+                for sid in dict.fromkeys(q.get("stage_id") for q in plan) if sid},
+            global_reflection_questions=0, reflection_in_follow_up=True,
+            max_follow_ups_per_question=2, min_dialogue_rounds=0, follow_ups_count_as_main=False,
+            done_rule="只问已确认完成的阶段；阶段一、二各3题，阶段三、四各2题。讲清楚就反馈换题，不清楚时用小例子引导，最多2轮延伸；AI反思融入末题，不增主问题。")
+    if spec.get("interview", {}).get("plan_version", 0) >= 8:
+        return dict(required_high_priority_completed=True, max_main_questions=len(plan),
+            main_questions_per_stage_min=3, main_questions_per_stage_max=4,
+            main_questions_by_stage={sid: sum(q.get("stage_id") == sid for q in plan)
+                for sid in dict.fromkeys(q.get("stage_id") for q in plan) if sid},
+            global_reflection_questions=0, reflection_in_follow_up=True,
+            max_follow_ups_per_question=3, min_dialogue_rounds=2, follow_ups_count_as_main=False,
+            done_rule="只问已确认完成的阶段；阶段一、二各4题，阶段三、四各3题。AI与独立验证反思融入最后一题延伸，最多3轮，不增加主问题；题单完成即结束。")
+    compact = spec.get("interview", {}).get("plan_version", 0) >= 7
     return dict(required_high_priority_completed=True, max_main_questions=len(plan),
-                main_questions_per_stage_min=5, main_questions_per_stage_max=6,
+                main_questions_per_stage_min=4 if compact else 5, main_questions_per_stage_max=4 if compact else 6,
+                global_reflection_questions=1 if compact and any(q.get("id") == "ai_reflection" for q in plan) else 0,
                 max_follow_ups_per_question=spec.get("interview", {}).get("max_follow_ups_per_question", 3),
                 follow_ups_count_as_main=False,
                 min_dialogue_rounds=spec.get("interview", {}).get("min_dialogue_rounds", 0),
-                done_rule="每阶段5至6个主问题，以报告亮点、设计取舍、不足和改进为主，少量相关原理与AI反思；每题后互动2至3轮，延伸不计主问题。")
+                done_rule=("每阶段4个主问题：亮点与设计取舍、不足与验证、改进与反思、相关基本原理；"
+                           "最后另加1道全局AI使用与独立验证反思题。每题后互动2至3轮，延伸不计主问题。" if compact else
+                           "每阶段5至6个主问题，以报告亮点、设计取舍、不足和改进为主，少量相关原理与AI反思；每题后互动2至3轮，延伸不计主问题。"))
 
 
 def _ensure_stage_question(plan: list[dict], template: dict, reviewed: dict) -> None:

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { RequireRole } from "@/app/RequireRole";
 import { createBatchAnalyses, deleteAnalysis, getAnalysisBatch, listAnalyses, listCourses, previewAnalysisDeletion, retryAnalysis } from "@/lib/api";
+import { WELLBEING_MODE } from "@/app/WellbeingDemo";
 import type { AnalysisBatch, AnalysisDeletionPreview, CourseSummary, SessionSummary } from "@/types/api";
 
 type StudentEntry = { key: string; student_name: string; student_number: string; files: File[] };
@@ -43,7 +44,8 @@ function EvaluationLibrary() {
   useEffect(() => {
     setEntries([newEntry()]);
     Promise.all([listCourses(), listAnalyses()]).then(([available, saved]) => {
-      setCourses(available); setCourseId(available[0]?.id || ""); setAnalyses(saved.filter(item => !deletedIdsRef.current.has(item.id)));
+      const reportCourses = available.filter(course => course.assignment_spec?.evaluation_mode !== WELLBEING_MODE);
+      setCourses(reportCourses); setCourseId(reportCourses[0]?.id || ""); setAnalyses(saved.filter(item => !deletedIdsRef.current.has(item.id)));
     }).catch(error => setMessage(error.message));
     const lastBatch = window.localStorage.getItem("voice-ta-last-analysis-batch");
     if (lastBatch) getAnalysisBatch(lastBatch).then(setBatch).catch(() => {});

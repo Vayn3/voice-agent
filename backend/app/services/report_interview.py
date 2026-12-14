@@ -8,7 +8,17 @@ import logging
 import re
 import time
 
-LABELS = dict(strength="报告亮点与依据", design="自己的设计与取舍", gap="不足与待核实之处",
+PLAN_VERSION = 11
+REPORT_FOCUSES = ("design", "gap", "improvement", "theory")
+LEGACY_MAIN_FOCUSES = ("design", "gap")
+REFLECTION_QUESTIONS = (
+    "做这份作业时，你可能参考过AI、课件或别人的写法。你凭什么判断一条建议可以用？",
+    "不管有没有用过AI，最后都要自己核对作业结果。你亲自做过哪项检查，让你对结果更有把握？",
+    "假设AI给出的做法跟你预想的不一样。换到这份作业上，你会先检查哪一点再决定要不要采纳？",
+    "做这份作业时，有些思路可以参考AI或资料，有些决定得自己拿主意。哪一处决定最能体现你自己的判断？",
+    "如果AI或参考资料给的办法能跑通，但你还没弄懂原因。你会怎么确认自己真正理解了这一步？",
+)
+LABELS = dict(strength="报告亮点与依据", design="报告亮点、设计与取舍", gap="不足与待核实之处",
               improvement="改进思路与反思", theory="与本设计有关的基本原理", ai_reflection="AI辅助与独立判断")
 REPORT_WORDS = r"报告(?:中|描述|声称|提及|提到|定义|提供|列出|详细)|文档(?:中|描述|章节|第)|设计说明"
 MINUTIAE = re.compile(r"%left|%right|负向断言|复制.{0,6}(?:line|column|行列)|yylval|yylineno|元数据|性能|复杂度|调用约定|NewTemp|EnterScope|offset|beq|回填地址|目标标号|哪一行|行号列号|短路求值|指令序列|最近最久|首选将哪个|增加一个.{0,8}类型|主要靠什么保证|嵌套.{0,8}(?:注释|/|星号)", re.I)
@@ -27,6 +37,24 @@ def discussable(analysis: dict, task: dict) -> bool:
     # A reported design can be defended without pretending its code was verified.
     return task["status"] == "insufficient_evidence" and bool(re.search(
         REPORT_WORDS, task.get("implementation_details", "")))
+
+
+def interview_stages(analysis: dict) -> list[tuple[dict, list[dict]]]:
+    # Review every stage, but defend only the confirmed continuous progress.
+    # Below milestone one, discuss the existing first-stage work only.
+    limit = max(1, int(analysis.get("stage_progress", {}).get("stage_index", 0)))
+    return [(s, tasks) for s in analysis.get("stage_assessments", [])[:limit]
+            if (tasks := [t for t in s["tasks"] if discussable(analysis, t)])]
+
+
+def attach_reflection(plan: list[dict]) -> list[dict]:
+    for q in plan:
+        if q.get("stage_id") in {"phase3", "phase4"} and q.get("interview_focus") == "gap":
+            q["focus"] = "不足、验证与改进"
+            q["report_context"]["verification_goal"] = q["focus"]
+    if plan and plan[-1].get("report_context"):
+        plan[-1]["reflection_follow_up"] = REFLECTION_QUESTIONS[0]
+    return plan
 
 
 def _unique(values: list, limit: int = 3) -> list[str]:
@@ -97,50 +125,105 @@ def _candidate(context: dict, focus: str, *, choice: bool, seed: int) -> dict:
         correct_option=choices[0]["correct_option"] if choice and focus == "theory" else None,
         guidance_choices=choices, report_context=context, evidence_hint="；".join(context["source_refs"]),
         sufficient_answer_criteria=["联系自己报告中的设计、样例或验证经历解释理由，允许指出尚未实现或尚未验证",
-            "区分报告声称、源码证据和实际运行；不以背概念、报工具名或仅选对选项代替作业熟悉度"])
+            "区分报告声称、源码证据和实际运行；不以背概念、报工具名或仅选对选项代替作业熟悉度"] +
+            (["结合自己的设计说明想解决的问题、优势与取舍；亮点并入本题交流，不另开主问题"] if focus == "design" else []))
 
 
-def build_report_plan(analysis: dict) -> list[dict]:
+def build_report_plan(analysis: dict, *, plan_version: int = PLAN_VERSION) -> list[dict]:
     from backend.app.services.assessment import Question, render_choice
-    from backend.app.services.compiler_questions import ai_question, main_question
+    from backend.app.services.method_questions import method_candidate
     plan = []
-    stages = [(s, [t for t in s["tasks"] if discussable(analysis, t)]) for s in analysis["stage_assessments"]]
-    stages = [(s, tasks) for s, tasks in stages if tasks]
+    stages = interview_stages(analysis)
+    focuses = ("design",) if plan_version >= 11 else LEGACY_MAIN_FOCUSES
     for stage_index, (stage, tasks) in enumerate(stages):
-        # Four report topics and one related concept. Rotate tasks to avoid
-        # repeatedly examining one easy or unverifiable aspect of a whole stage.
-        for index, focus in enumerate(["strength", "design", "gap", "improvement", "theory"]):
-            task = tasks[index % len(tasks)]
+        # Classroom knowledge is drawn separately for each round.
+        # Stable IDs keep the meaning of retained historical questions.
+        for order, focus in enumerate(focuses):
+            index = REPORT_FOCUSES.index(focus) + 1
+            task = tasks[order % len(tasks)]
             context = context_for(analysis, task, focus)
             plan.append(Question(id=f"report_{stage['stage_id']}_{index + 1}", stage_id=stage["stage_id"],
                 stage_name=stage["stage_name"], category="theory" if focus == "theory" else "implementation",
-                **_candidate(context, focus, choice=index % 2 == (0 if stage_index % 2 == 0 or stage_index == len(stages)-1 else 1), seed=index)).model_dump())
-    if stages:
-        stage, tasks = stages[-1]
-        context = context_for(analysis, tasks[0], "ai_reflection")
-        candidate = main_question(ai_question(), choice=False)
-        candidate["question"] = (f"围绕你报告里的{context['task_title']}，能说说一次你自己作决定、或检查和修改AI建议的经历吗？没用AI也可以谈独立完成的过程。")
-        plan.append(Question(id="ai_reflection", stage_id=stage["stage_id"], stage_name=stage["stage_name"],
-            focus=LABELS["ai_reflection"], interview_focus="ai_reflection", report_context=context,
-            sufficient_answer_criteria=["说明自己与AI各自承担的工作、一次核对或修改经历，以及仍需自己判断的局限；未使用AI时谈独立验证"],
-            **candidate).model_dump())
-    else:
+                **method_candidate(context, focus, choice=(stage_index + order) % 2 == 1, seed=index)).model_dump())
+    if not stages:
         plan.append(Question(id="impl_scope", focus="当前材料与完成范围", category="implementation",
             question="你提交的材料里，哪一部分最能说明你已经完成的工作？").model_dump())
     for question in plan:
         question["follow_up_when_insufficient"] = [render_choice(c) for c in question["guidance_choices"]]
-    return plan
+    return attach_reflection(plan)
+
+
+def plan_fingerprint(plan: list[dict]) -> str:
+    return hashlib.sha256(json.dumps([{k: q.get(k) for k in
+        ["id", "report_context", "interview_focus", "question_type", "choice_evaluation", "reflection_follow_up", "learning_goal"]}
+        for q in plan], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def reduce_saved_report_plan(analysis: dict) -> list[dict] | None:
+    """Retain the design question and verified context from each covered stage."""
+    from backend.app.services.assessment import Question
+    plan = analysis.get("question_plan", [])
+    if len({q.get("id") for q in plan}) != len(plan):
+        return None
+    stages = {s["stage_id"] for s, tasks in interview_stages(analysis)}
+    if not stages:
+        return deepcopy(plan) if len(plan) == 1 and plan[0].get("id") == "impl_scope" else None
+    version = analysis.get("interview_policy", {}).get("plan_version")
+    old_focuses = ["strength", *REPORT_FOCUSES] if version == 6 else list(REPORT_FOCUSES)
+    for sid in stages:
+        topics = [q.get("interview_focus") for q in plan
+                  if q.get("stage_id") == sid and q.get("interview_focus") != "ai_reflection"]
+        expected = old_focuses
+        if version in {9, 10}:
+            expected = list(LEGACY_MAIN_FOCUSES)
+            if version == 9 and sid in {"phase1", "phase2"}:
+                expected.append("theory")
+        if sorted(topics, key=str) != sorted(expected):
+            return None
+    kept = deepcopy([q for q in plan if q.get("stage_id") in stages and q.get("interview_focus") == "design"])
+    for q in kept:
+        if q.get("interview_focus") == "design":
+            q["focus"] = LABELS["design"]
+            q.setdefault("report_context", {})["verification_goal"] = LABELS["design"]
+            q["sufficient_answer_criteria"] = list(dict.fromkeys(q.get("sufficient_answer_criteria", []) +
+                ["结合自己的设计说明想解决的问题、优势与取舍；亮点并入本题交流，不另开主问题"]))
+        Question.model_validate(q)
+    return attach_reflection(kept)
+
+
+def simplify_saved_plan(analysis: dict) -> list[dict]:
+    """New wording from saved evidence; retain human-verified task context."""
+    from backend.app.services.method_questions import method_candidate
+    from backend.app.services.assessment import Question, render_choice
+    plan = build_report_plan(analysis)
+    for q in plan:
+        candidates = [old for old in analysis.get("question_plan", [])
+            if old.get("task_id") == q.get("task_id") and old.get("report_context")]
+        candidates.sort(key=lambda old: (old.get("interview_focus") != q.get("interview_focus"), old.get("interview_focus") != "design"))
+        previous = candidates[0]["report_context"] if candidates else None
+        if not previous or not q.get("report_context"):
+            continue
+        for key in ("implementation_details", "report_summary", "source_refs", "strengths", "weaknesses", "tests",
+                    "task_status", "evidence_basis", "caution"):
+            if key in previous:
+                q["report_context"][key] = deepcopy(previous[key])
+        candidate = method_candidate(q["report_context"], q["interview_focus"], choice=q["question_type"] == "choice", seed=0)
+        q.update(Question.model_validate(dict(q, **candidate)).model_dump())
+        q["follow_up_when_insufficient"] = [render_choice(c) for c in q["guidance_choices"]]
+    return attach_reflection(plan)
 
 
 def refine_report_plan(analysis: dict, config) -> dict:
     """One cached wording pass over saved evidence; never rereads student files."""
     if analysis.get("interview_policy", {}).get("plan_version", 0) < 6:
         return analysis
+    from backend.app.services.method_questions import contextualize_method_question, refresh_saved_guidance
+    analysis = refresh_saved_guidance(analysis)
     plan = analysis.get("question_plan", [])
-    fingerprint = hashlib.sha256(json.dumps([{k: q.get(k) for k in ["id", "report_context", "interview_focus", "question_type", "choice_evaluation"]}
-                                            for q in plan], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    fingerprint = plan_fingerprint(plan)
+    version = analysis.get("interview_policy", {}).get("plan_version", PLAN_VERSION)
     previous = analysis.get("_interview_plan_generation", {})
-    if previous.get("version") == 6 and previous.get("source_fingerprint") == fingerprint and previous.get("status") in {"model", "model_with_fallback", "fallback"}:
+    if previous.get("version") == version and previous.get("source_fingerprint") == fingerprint and previous.get("status") in {"model", "model_with_fallback", "fallback", "reused", "simplified"}:
         return analysis
     if not config.dashscope_api_key.strip():
         return analysis
@@ -153,21 +236,26 @@ def refine_report_plan(analysis: dict, config) -> dict:
     try:
         facts = {}
         slots = []
-        editable = [q for q in plan if q.get("interview_focus") in {"strength", "design", "gap", "improvement"}]
+        editable = [q for q in plan if q.get("interview_focus") in {"strength", "design", "gap", "improvement", "theory"}]
         for q in editable:
             context = q.get("report_context", {})
             tid = context.get("task_id", q.get("task_id", ""))
             if tid and tid not in facts:
-                facts[tid] = {k: context.get(k) for k in ["task_title", "task_status", "evidence_basis", "source_refs", "strengths", "weaknesses", "tests"]}
-                facts[tid]["design_summary"] = context.get("report_summary", context.get("implementation_details", ""))[:500]
-            slots.append({k: q.get(k) for k in ["id", "stage_name", "question_type", "choice_evaluation", "interview_focus"]} | {"task_id": tid})
+                facts[tid] = {k: context.get(k) for k in ["task_title", "task_status", "evidence_basis"]}
+                for key in ("strengths", "weaknesses"):
+                    facts[tid][key] = context.get(key, [])[:1]
+                facts[tid]["design_summary"] = context.get("report_summary", context.get("implementation_details", ""))[:200]
+            slots.append({k: q.get(k) for k in ["id", "stage_name", "question_type", "choice_evaluation", "interview_focus", "learning_goal", "question", "options", "correct_option"]} | {"task_id": tid})
         prompt = """你负责为保存的学生报告生成具体、口语化的主问题。facts按任务去重，questions指定不可改变的ID、题型和主题。
-只改写四类报告题：亮点问好处凭什么成立，设计问选择与取舍，不足问待核实之处，改进问如何验证。每题一个具体点，约35至65字；不要通用题前机械加“你的报告”。
+主线是帮助学生弄清自己的方法、发现知识薄弱点并补足。design问采用什么办法或为什么这样做，gap从报告疑点提出一个容易理解的小情境，theory只问一个能帮助理解该方法的基本道理。
+用平时聊天的话。先用一句话交代学生正在讨论哪一步或遇到什么情况，再问一个具体问题，通常两句话约35至85字。背景能帮学生听懂问题，但不先给答案，不照念报告审查摘录。解释必要术语，避免含糊的“这一步”“它”“图个啥”，不同时问方法、原理、优点、测试等多件事。
+questions已提供基础问法，这是难度上限：沿用其意思，只用该学生报告的一点做法使说法更贴近本人；不能因为facts有高级实现就升级难度。事实太复杂时直接保留基础问法，不必改写。
+把高级术语翻成白话：变量信息像登记本，程序结构像一棵树，中间形式像过渡记录，最后结果像能执行的步骤。不要问哈希和链表选择、作用域机制、三地址码、汇编、字节地址、工具规则或缺失功能如何补上，不默认学生应掌握这些细节。找知识薄弱点不等于让学生承诺补代码。
 从对应task_id的事实取材：如报告区分关键字与变量名，可问“这样做想避免什么混淆？”；如先生成中间代码再生成目标代码，可问“为什么分两步？”。这些仅是问法示例，不可冒充学生报告事实。
-不背算法、函数名、行号或工具语法，不考实现细枝末节；细节留给后续围绕实际回答的交流。报告声明用“报告提到”，不能说已运行成功；审查发现不能冒充报告原文。
+少问或不问代码：不考算法步骤、结构体、字段、指针、函数名、文件名、行号、工具语法或寄存器细节；后续追问也不转入这些细节。必要的课程概念换成白话说明。报告声明不能说已运行成功；审查发现不能冒充报告原文。
 无明确亮点时问设计意图，无缺陷证据时请其自查边界和验证；不虚构bug、缺少文件、性能问题或新增功能要求。
-choice题给两个可比较的设计目的/处理/验证思路，每项12至25字；不能用“认真做/什么都不做”作空泛选项。reasoning无唯一答案，correct_option=null；knowledge才填合法字母。
-open题options=[]、correct_option=null。仅输出指定ID，不增删合并、不改主题或范围；基本原理与AI题由程序保留，不在本次生成。
+choice题问句只描述情境，不把选项再重复放进问句。两个选项单独放options，每项约8至18字；不能用“认真做/什么都不做”作空泛选项。reasoning无唯一答案，correct_option=null；knowledge才填合法字母，正确项须符合基本道理。
+open题options=[]、correct_option=null。仅输出指定ID，不增删合并、不改主题或范围；AI反思延伸由程序保留，不在本次生成。
 输出JSON：{"questions":[{"id":"原ID","question":"主问题，不含选项字母","options":[],"correct_option":null}]}。
 任务事实与题目目录：""" + json.dumps(dict(facts=facts, questions=slots), ensure_ascii=False, separators=(",", ":"))
         options = dict(response_format={"type": "json_object"})
@@ -189,7 +277,7 @@ open题options=[]、correct_option=null。仅输出指定ID，不增删合并、
                 continue
             entry = by_id[original["id"]]
             try:
-                if not isinstance(entry.get("question"), str) or not 12 <= len(entry["question"]) <= 240:
+                if not isinstance(entry.get("question"), str) or not 8 <= len(entry["question"]) <= 100:
                     raise ValueError("planner question too vague or long")
                 if original["question_type"] == "open" and (entry.get("options") or entry.get("correct_option")):
                     raise ValueError("planner changed open question format")
@@ -201,9 +289,16 @@ open题options=[]、correct_option=null。仅输出指定ID，不增删合并、
                     raise ValueError("planner choice requires two simple options")
                 if MINUTIAE.search(item["question"] + "".join(item["options"])):
                     raise ValueError("planner asks implementation minutiae")
+                from backend.app.services.method_questions import CODE_DETAIL, TECHNICAL_QUESTION
+                from backend.app.services.spoken_turns import one_question
+                stem = item["question"].replace("?", "？").strip()
+                wording = stem + "".join(item["options"])
+                if CODE_DETAIL.search(wording) or TECHNICAL_QUESTION.search(wording) or one_question(stem) != stem or any(len(o) > 30 for o in item["options"]):
+                    raise ValueError("planner wording is not plain and focused")
                 if not original["report_context"].get("weaknesses") and re.search(
                         r"缺少|缺乏|但缺|样例较少|没有.{0,5}(?:源码|测试|输出)", item["question"]):
                     raise ValueError("planner invents a missing artifact")
+                item["question"] = contextualize_method_question(item["task_id"], item["interview_focus"], stem)
             except (ValueError, TypeError, KeyError):
                 item = deepcopy(original)
                 rejected.append(original["id"])
@@ -214,7 +309,7 @@ open题options=[]、correct_option=null。仅输出指定ID，不增删合并、
         reason_detail = str(exc)[:100] if type(exc) is ValueError and str(exc).startswith("planner ") else type(exc).__name__
         logging.getLogger("uvicorn.error.interview").warning("Report question wording unavailable (%s); retaining evidence-bound plan", reason_detail)
         status, reason = "fallback", type(exc).__name__
-    result["_interview_plan_generation"] = dict(version=6, status=status, model=config.dashscope_code_model,
+    result["_interview_plan_generation"] = dict(version=version, status=status, model=config.dashscope_code_model,
         source_fingerprint=fingerprint, elapsed_seconds=round(time.monotonic() - started, 2), reason=reason,
         rejected_question_ids=rejected)
     return result

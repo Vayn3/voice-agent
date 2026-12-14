@@ -44,6 +44,34 @@ class MySQLStore:
                 source = db.scalar(select(ReportRow).where(ReportRow.id == session.source_analysis_id).with_for_update())
                 if source is None or (source.result or {}).get("_deletion_pending"):
                     raise EvaluationUnavailable("原作业分析已删除或正在删除")
+                policy = (session.result or {}).get("interview_policy", {})
+                if session.course_id and policy.get("plan_version", 0) >= 10 and policy.get("classroom_check", {}).get("bank_id") == "compiler-classroom":
+                    from backend.app.services.classroom_bank import with_classroom_question
+                    # Serialize course-wide draws across students and workers.
+                    # Selection and saving share a transaction: a failed insert
+                    # never consumes a draw, and a restart retains the history.
+                    db.scalar(select(CourseRow).where(CourseRow.id == session.course_id).with_for_update())
+                    qid = ReportRow.result["classroom_check"]["question_id"].as_string()
+                    sequence = ReportRow.result["classroom_check"]["draw_sequence"].as_integer()
+                    draws = db.execute(select(qid, sequence, ReportRow.created_at, ReportRow.id).where(
+                        ReportRow.course_id == session.course_id, qid.is_not(None))).all()
+                    # Even ORDER BY a scalar JSON expression can make MySQL
+                    # retain the source JSON in its sort buffer. Sort the small
+                    # projected history in Python instead.
+                    draws = sorted(draws, key=lambda item: (item[2], item[3]))
+                    # MySQL timestamps may have only second precision. A
+                    # persisted sequence keeps concurrent/same-second draws in
+                    # their actual order across cycle boundaries and restarts.
+                    legacy = [qid for qid, seq, _, _ in draws if not isinstance(seq, int) or seq < 1]
+                    numbered = sorted((seq, qid) for qid, seq, _, _ in draws if isinstance(seq, int) and seq > 0)
+                    history = [*legacy, *(qid for _, qid in numbered)]
+                    session.result = with_classroom_question(session.result, previous_question_ids=history)
+                    draw_number = (numbered[-1][0] if numbered else 0) + 1
+                    session.result["classroom_check"]["draw_sequence"] = draw_number
+                    last = session.result["question_plan"][-1]
+                    if last.get("reflection_follow_up"):
+                        from backend.app.services.report_interview import REFLECTION_QUESTIONS
+                        last["reflection_follow_up"] = REFLECTION_QUESTIONS[(draw_number - 1) % len(REFLECTION_QUESTIONS)]
             db.add(
                 ReportRow(
                     id=session.id,

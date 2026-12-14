@@ -28,12 +28,13 @@ class ReportInterviewTests(unittest.TestCase):
         result=validate_analysis(report_only(),SPEC,'all')
         self.assertEqual(result['stage_progress']['stage_index'],0)
         self.assertEqual(result['stage_progress']['baseline_score'],0)
-        self.assertEqual(len(result['question_plan']),21)
-        for stage in SPEC['stages']:
+        self.assertEqual(len(result['question_plan']),1)
+        self.assertEqual({q['stage_id'] for q in result['question_plan']},{'phase1'})
+        for stage in SPEC['stages'][:1]:
             questions=[q for q in result['question_plan'] if q['stage_id']==stage['id']]
-            self.assertEqual([q['interview_focus'] for q in questions[:5]],['strength','design','gap','improvement','theory'])
-            self.assertEqual(sum(q['category']=='implementation' for q in questions),4)
-            self.assertEqual(sum(q['category']=='theory' for q in questions),1)
+            self.assertEqual([q['interview_focus'] for q in questions],['design'])
+            self.assertEqual(sum(q['category']=='implementation' for q in questions),1)
+            self.assertEqual(sum(q['category']=='theory' for q in questions),0)
             for q in questions:
                 self.assertTrue(q['report_context']['source_refs'])
                 self.assertEqual(q['report_context']['evidence_basis'],'reported_design')
@@ -44,7 +45,7 @@ class ReportInterviewTests(unittest.TestCase):
             for task in stage['tasks']:task.update(status='missing',score=0,implementation_details='尚未实现',evidence=[])
         result=validate_analysis(data,SPEC,'all')
         self.assertEqual({q['stage_id'] for q in result['question_plan']},{'phase1'})
-        self.assertEqual(len(result['question_plan']),6)
+        self.assertEqual(len(result['question_plan']),1)
 
     def test_followups_receive_real_design_strength_gap_and_test_not_other_students(self):
         data=report_only()
@@ -54,15 +55,15 @@ class ReportInterviewTests(unittest.TestCase):
             weaknesses=['最长名字的边界尚未测试'],tests=['ALICE_LONG_IDENTIFIER'],evidence=['alice.docx:3.2'])])]
         from backend.app.services.assessment import compiler_question_plan
         a['question_plan']=compiler_question_plan(a,SPEC)
-        q=a['question_plan'][0]
+        q=next(q for q in a['question_plan'] if q['task_id']=='p1-lexer')
         lesson=ConversationalInterview(a['question_plan'],None,a)
         context=lesson._evidence(q)
         prompt=build_coaching_prompt(question=q,evidence=context,interactions=0,must_advance=False)
         self.assertIn('Alice用前缀树识别名字',prompt)
         self.assertIn('共享前缀',prompt)
         self.assertIn('最长名字',prompt)
-        self.assertIn('ALICE_LONG_IDENTIFIER',prompt)
-        self.assertIn('alice.docx:3.2',prompt)
+        self.assertNotIn('ALICE_LONG_IDENTIFIER',prompt)
+        self.assertNotIn('alice.docx:3.2',prompt)
         self.assertNotIn('bob.docx',prompt)
         self.assertIn('不转成一串通用概念题',prompt)
 
@@ -70,7 +71,7 @@ class ReportInterviewTests(unittest.TestCase):
         analysis=validate_analysis(report_only(),SPEC,'all');before=copy.deepcopy(analysis)
         entries=[dict(id=q['id'],question='报告采用分层结构处理输入，你为什么作出这个选择？',options=q['options'],
                       correct_option=q['correct_option'],category='invented',report_context={'source_refs':['invented.py']})
-                 for q in analysis['question_plan'] if q['interview_focus'] in {'strength','design','gap','improvement'}]
+                 for q in analysis['question_plan'] if q['interview_focus'] in {'design','gap','theory'}]
         response=SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop',message=SimpleNamespace(content=json.dumps({'questions':entries})))])
         client=MagicMock();client.__enter__.return_value=client;client.chat.completions.create.return_value=response
         with patch('openai.OpenAI',return_value=client):
@@ -95,8 +96,8 @@ class ReportInterviewTests(unittest.TestCase):
         self.assertEqual(result['question_plan'],analysis['question_plan'])
 
     def test_report_reasoning_choices_cannot_acquire_a_fixed_answer_key(self):
-        analysis=validate_analysis(report_only(),SPEC,'all')
-        editable=[q for q in analysis['question_plan'] if q['interview_focus'] in {'strength','design','gap','improvement'}]
+        analysis=validate_analysis(submission(2),SPEC,'all')
+        editable=[q for q in analysis['question_plan'] if q['interview_focus'] in {'design','gap','theory'}]
         entries=[dict(id=q['id'],question='你报告分层处理输入，这样设计主要想解决什么问题？',
             options=q['options'],correct_option=None) for q in editable]
         choice=next(q for q in editable if q['question_type']=='choice')
@@ -111,8 +112,8 @@ class ReportInterviewTests(unittest.TestCase):
         self.assertIsNone(saved['correct_option'])
 
     def test_one_overly_detailed_question_does_not_discard_other_report_questions(self):
-        analysis=validate_analysis(report_only(),SPEC,'all')
-        editable=[q for q in analysis['question_plan'] if q['interview_focus'] in {'strength','design','gap','improvement'}]
+        analysis=validate_analysis(submission(2),SPEC,'all')
+        editable=[q for q in analysis['question_plan'] if q['interview_focus'] in {'design','gap','theory'}]
         entries=[dict(id=q['id'],question='你报告分层处理输入，这样设计主要想避免哪种混淆？',
                       options=q['options'],correct_option=q['correct_option']) for q in editable]
         entries[0]['question']='请解释NewTemp的命名算法和生成机制是什么？'
@@ -125,7 +126,7 @@ class ReportInterviewTests(unittest.TestCase):
         self.assertEqual(result['_interview_plan_generation']['rejected_question_ids'],[editable[0]['id']])
         self.assertEqual(result['question_plan'][0],analysis['question_plan'][0])
         self.assertIn('分层处理输入',result['question_plan'][1]['question'])
-        self.assertEqual(result['question_plan'][-1]['question_type'],'open')
+        self.assertTrue(result['question_plan'][-1]['reflection_follow_up'])
 
 
 if __name__=='__main__':unittest.main()

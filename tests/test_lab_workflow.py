@@ -26,6 +26,7 @@ from backend.app.services.assessment import finalize_assessment, validate_analys
 from backend.app.services.dashscope_analyzer import _json_completion, analyze_report_file, source_chunks, summarize_voice_qa
 from backend.app.services.prompt_templates import complete_question_plan
 from backend.app.services.submission_files import SubmissionError, collect_submission, decode_source
+from backend.app.services.wellbeing_demo import CaseSignals, TOPICS, WellbeingInterview
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = json.loads((ROOT / "data/courses/compiler-2026.json").read_text(encoding="utf-8"))
@@ -75,6 +76,49 @@ class UploadTests(unittest.TestCase):
         manifest = self.collect([UploadFile(filename="project.zip", file=io.BytesIO(data.getvalue()))])
         self.assertEqual(manifest[0]["name"], "project.zip/phase1/lex.l")
         self.assertEqual(manifest[-1]["kind"], "excluded")
+
+    def test_finder_zip_ignores_appledouble_and_keeps_original_readme_and_source(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("__MACOSX/σæ¿σÑòΘ╛Ö-labs/labs/._README.md", b"\x00\x05\x16\x07binary metadata")
+            archive.writestr("labs/._lex.l", b"\x00\x05\x16\x07binary metadata")
+            archive.writestr("labs/.DS_Store", b"\x00\x00Finder metadata")
+            archive.writestr("labs/README.md", "学生自己编写的正文\nREADME_TAIL")
+            archive.writestr("labs/lex.l", "%%\n[a-z]+ return ID;\n%%\nSOURCE_TAIL")
+            archive.writestr("labs/.hidden.md", "真正的隐藏文本仍要分析")
+        with tempfile.TemporaryDirectory() as root:
+            _, manifest = asyncio.run(collect_submission([UploadFile(filename="周奕龙-labs.zip", file=io.BytesIO(data.getvalue()))],Path(root)/"submission"))
+            self.assertEqual([Path(item['name']).name for item in manifest],['README.md','lex.l','.hidden.md'])
+            self.assertIn('README_TAIL',Path(manifest[0]['stored_path']).read_text())
+            self.assertIn('SOURCE_TAIL',Path(manifest[1]['stored_path']).read_text())
+
+    def test_metadata_does_not_consume_real_file_quota(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            for index in range(150):
+                archive.writestr(f"labs/source{index}.c", f"int value{index};")
+                archive.writestr(f"__MACOSX/labs/._source{index}.c", b"\x00metadata")
+        manifest = self.collect([UploadFile(filename='mac.zip',file=io.BytesIO(data.getvalue()))])
+        self.assertEqual(len(manifest),150)
+        self.assertTrue(all(item['kind']=='source' for item in manifest))
+
+    def test_metadata_only_archive_still_requires_real_material_and_does_not_bypass_path_checks(self):
+        for name, error in [("__MACOSX/labs/._README.md", "没有可分析"),
+                            ("__MACOSX/../._README.md", "不安全路径")]:
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as archive: archive.writestr(name,b'\x00metadata')
+            with self.assertRaisesRegex(SubmissionError,error):
+                self.collect([UploadFile(filename='meta.zip',file=io.BytesIO(data.getvalue()))])
+
+    def test_direct_metadata_upload_is_ignored_but_binary_real_source_still_rejected(self):
+        manifest = self.collect([UploadFile(filename='._README.md',file=io.BytesIO(b'\x00metadata')),
+                                 UploadFile(filename='.DS_Store',file=io.BytesIO(b'\x00Finder')),
+                                 UploadFile(filename='README.md',file=io.BytesIO(b'real report'))])
+        self.assertEqual([item['name'] for item in manifest],['README.md'])
+        data=io.BytesIO()
+        with zipfile.ZipFile(data,'w') as archive: archive.writestr('labs/main.c',b'\x00corrupt source')
+        with self.assertRaisesRegex(SubmissionError,'二进制'):
+            self.collect([UploadFile(filename='source.zip',file=io.BytesIO(data.getvalue()))])
 
     def test_zip_traversal_rejected(self):
         for name in ["../bad.c", "C:/bad.c", "/bad.c", "..\\bad.c"]:
@@ -283,6 +327,44 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(result["question_coverage"][0]["question_id"], "old_q")
 
 
+class WellbeingInterviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_already_shared_impact_to_skip_the_question(self):
+        interview = WellbeingInterview(SystemConfigIn())
+        sleep = CaseSignals(observations={"sleep": {"quote": "最近都睡不好", "state": "affected"}}, safety="routine")
+        fabricated = CaseSignals(observations={"study": {"quote": "编造的学习影响", "state": "affected"}}, safety="routine")
+        with patch("backend.app.services.wellbeing_demo._read_signals", side_effect=[sleep, fabricated, *[fabricated] * 3]):
+            reply = await interview.answer_interactively("考试压力让我最近都睡不好")
+            self.assertTrue(reply.startswith("睡不好确实挺累的"))
+            self.assertTrue(reply.endswith(TOPICS["mood"][1]))
+            for topic in ("study", "coping", "support"):
+                self.assertTrue((await interview.answer_interactively("我想跳过")).endswith(TOPICS[topic][1]))
+            self.assertIsNone(await interview.answer_interactively("我想跳过"))
+        self.assertEqual(interview.questions_asked, 5)
+        self.assertIn("学校心理咨询中心", interview.closing_feedback)
+        self.assertIn("你不用一个人扛", interview.closing_feedback)
+        self.assertNotIn(interview.report["conclusion"], interview.closing_feedback)
+        self.assertNotIn(interview.report["next_step"], interview.closing_feedback)
+        self.assertEqual(interview.report["observations"][2]["quote"], "最近都睡不好")
+        self.assertIsNone(interview.report["observations"][3]["quote"])
+
+    async def test_evening_mood_alone_does_not_skip_the_sleep_question(self):
+        interview = WellbeingInterview(SystemConfigIn())
+        evidence = {"quote": "晚上经常感到紧张", "state": "affected"}
+        stress = CaseSignals(observations={}, safety="routine")
+        mood = CaseSignals(observations={"mood": evidence, "sleep": evidence}, safety="routine")
+        with patch("backend.app.services.wellbeing_demo._read_signals", side_effect=[stress, mood]):
+            self.assertTrue((await interview.answer_interactively("期末作业比较多")).endswith(TOPICS["mood"][1]))
+            self.assertTrue((await interview.answer_interactively("我晚上经常感到紧张")).endswith(TOPICS["sleep"][1]))
+
+    async def test_immediate_safety_signal_ends_the_exercise_with_urgent_support(self):
+        interview = WellbeingInterview(SystemConfigIn())
+        signals = CaseSignals(observations={}, safety="urgent")
+        with patch("backend.app.services.wellbeing_demo._read_signals", return_value=signals):
+            self.assertIsNone(await interview.answer_interactively("案例人物需要立即帮助"))
+        self.assertEqual(interview.questions_asked, 1)
+        self.assertIn("立即联系当地紧急服务", interview.closing_feedback)
+
+
 class DatabaseAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -310,14 +392,22 @@ class DatabaseAPITests(unittest.TestCase):
     def test_catalog_reproducible_idempotent_and_visible_to_teacher(self):
         seed_courses()
         with self.factory() as db:
-            rows = db.scalars(select(database.CourseRow)).all()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0].teacher_name, "胡雯蔷")
+            rows = {row.id: row for row in db.scalars(select(database.CourseRow))}
+            self.assertEqual(set(rows), {"COMP2026", "PSY2026"})
+            self.assertEqual(rows["COMP2026"].teacher_name, "胡雯蔷")
         teacher = self.client.post("/api/auth/login", json=dict(username="teacher", password="teacher123")).json()
         result = self.client.get("/api/courses", params=dict(teacher_user_id=teacher["id"])).json()
-        self.assertEqual(result[0]["name"], "编译技术实验")
-        self.assertEqual(len(result[0]["assignment_spec"]["stages"]), 4)
-        self.assertEqual(result[0]["assignment_spec"]["semantic_error_minimum"], 15)
+        courses = {course["id"]: course for course in result}
+        self.assertEqual(courses["COMP2026"]["name"], "编译技术实验")
+        self.assertEqual(len(courses["COMP2026"]["assignment_spec"]["stages"]), 4)
+        self.assertEqual(courses["COMP2026"]["assignment_spec"]["semantic_error_minimum"], 15)
+        self.assertEqual(courses["PSY2026"]["name"], "大学生心理教育课")
+
+    def test_wellbeing_voice_route_is_specific_to_the_course(self):
+        with self.client.websocket_connect("/api/courses/COMP2026/wellbeing-demo/voice-qa") as websocket:
+            self.assertEqual(websocket.receive_json()["type"], "error")
+        self.assertEqual(self.client.get("/api/courses/PSY2026/sessions").json(), [])
+        self.assertEqual(self.client.post("/api/courses/PSY2026/sessions", data={"student_name": "验收"}).status_code, 400)
 
     def test_multifile_api_preserves_stage_history_and_hides_local_paths(self):
         student = self.client.post("/api/auth/login", json=dict(username="student", password="student123")).json()
@@ -377,16 +467,24 @@ class DatabaseAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         sid = response.json()["session"]["id"]
         analysis = self.client.get(f"/api/sessions/{sid}").json()["result"]
+        from backend.app.services.classroom_bank import with_classroom_question
+        analysis = with_classroom_question(analysis)
         plan = analysis["question_plan"]
         old_record = self.client.post(f"/api/sessions/{sid}/qa-records", json=dict(question="旧题单的困难问题", answer="我不会")).json()
         records = [self.client.post(f"/api/sessions/{sid}/qa-records", json=dict(question=q["question"], answer="具体实现回答")).json() for q in plan]
+        events=[dict(record_id=r['id'],question_id=q['id'],category=q['category'],kind='main',answer=r['answer']) for q,r in zip(plan,records)]
+        reflection_record=self.client.post(f"/api/sessions/{sid}/qa-records",json=dict(question=plan[-1]['reflection_follow_up'],answer='我对照课件自己写，借助AI时先用小样例核对，再修改建议')).json()
+        events.append(dict(record_id=reflection_record['id'],question_id=plan[-1]['id'],category='ai_experience',kind='dialogue',assistance='none',answer=reflection_record['answer']))
+        records.append(reflection_record)
+        analysis['interview_evidence']=events
         main.store.update_result(sid, dict(analysis, voice_interview=dict(plan_version=CATALOG['assignment_spec']['interview']['plan_version'], record_ids=[r["id"] for r in records])))
         data = assessment_fixture(plan, records[0]["id"])
         for item, record in zip(data["question_coverage"], records):
             item["record_ids"] = [record["id"]]
+        data['question_coverage'][-1]['record_ids'].append(reflection_record['id'])
         for component in ["theory", "code_familiarity", "reflection"]:
             category = dict(reflection='ai_experience',code_familiarity='implementation',theory='theory')[component]
-            record = next(r for q,r in zip(plan,records) if q['category']==category)
+            record = next(r for event,r in zip(events,records) if event['category']==category)
             data[component] = dict(score=80, rationale="实际答辩证据", evidence=[record["id"]])
         assessment = finalize_assessment(data, plan, records, "当前提交", analysis=analysis)
         with patch.object(main, "summarize_voice_qa", return_value=assessment) as summarizer:

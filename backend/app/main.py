@@ -56,19 +56,24 @@ from backend.app.services.realtime_dialog import (
     build_realtime_system_prompt,
     realtime_error_message,
     provider_error_message,
+    is_thinking_pause,
 )
 from backend.app.services.assessment import is_compiler_progress
 from backend.app.services.interview import PlannedInterview
 from backend.app.services.conversational_interview import ConversationalInterview
 from backend.app.services.dialogue_coach import DialogueCoach
 from backend.app.services.report_interview import refine_report_plan
+from backend.app.services.classroom_bank import with_classroom_question
 from backend.app.services.evaluation_archive import analysis_snapshot, archive_path, write_archive
 from backend.app.services.evaluation_lifecycle import EvaluationUnavailable, evaluation_access, evaluation_lock
 from backend.app.services.analysis_deletion import DeletionError, delete_analysis, deletion_preview
+from backend.app.services.wellbeing_demo import WELLBEING_MODE, WellbeingInterview
 from backend.app.store import store
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
+DEMO_CONFIG = BASE_DIR / "data" / "course-demo.json"
+COMPILER_DEMO_QUESTION = "你在报告里用 if 和 ifx 做了测试。为什么扫描器把 ifx 当作一个标识符？"
 logger = logging.getLogger(__name__)
 _analysis_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="student-analysis")
 _queued_analyses: set[str] = set()
@@ -218,6 +223,7 @@ def _analyze_in_background(session_id: str) -> None:
             assignment_spec=session.assignment_spec,
             stage_id=session.stage_id,
             submission_files=session.submission_files,
+            review_cache_dir=session.stored_path.parent / '.analysis-cache',
             config=config,
             progress_callback=progress_changed,
         )
@@ -339,6 +345,42 @@ def get_course(course_id: str) -> CourseDetail:
     )
 
 
+def _compiler_demo_source() -> ReportSession:
+    try:
+        analysis_id = json.loads(DEMO_CONFIG.read_text(encoding="utf-8"))["compiler_analysis_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "编译技术示例报告尚未配置。") from None
+    source = store.get(analysis_id) if isinstance(analysis_id, str) else None
+    if (not source or source.course_id != "COMP2026" or source.source_analysis_id or source.student_user_id
+            or source.student_name != "编译原理 Demo · 演示学生" or source.status != "completed" or not source.result
+            or source.result.get("_deletion_pending")):
+        raise HTTPException(503, "编译技术示例报告尚未分析完成。")
+    return source
+
+
+@app.get("/api/demos/compiler")
+def get_compiler_demo() -> dict[str, str]:
+    source = _compiler_demo_source()
+    return {"analysis_id": source.id, "filename": source.original_filename}
+
+
+@app.websocket("/api/courses/{course_id}/wellbeing-demo/voice-qa")
+async def wellbeing_voice_qa_websocket(websocket: WebSocket, course_id: str) -> None:
+    await websocket.accept()
+    course = store.get_course(course_id)
+    if not course or course.assignment_spec.get("evaluation_mode") != WELLBEING_MODE:
+        await websocket.send_json({"type": "error", "message": "此课程没有心理教育案例练习。"})
+        await websocket.close()
+        return
+    try:
+        config = config_store.require_private()
+    except MissingConfigError:
+        await websocket.send_json({"type": "error", "message": "请联系管理员配置语言模型后再试。"})
+        await websocket.close()
+        return
+    await _run_voice_qa(websocket, course_id, config, wellbeing=WellbeingInterview(config))
+
+
 @app.get("/api/courses/{course_id}/sessions", response_model=list[SessionSummary])
 def list_course_sessions(course_id: str) -> list[SessionSummary]:
     if store.get_course(course_id) is None:
@@ -360,6 +402,8 @@ async def create_course_session(
     if course is None:
         raise HTTPException(status_code=404, detail="课程不存在。")
 
+    if course.assignment_spec.get("evaluation_mode") == WELLBEING_MODE:
+        raise HTTPException(400, "本课程使用情景问答，请从课程页进入练习。")
     valid_stages = {s["id"] for s in course.assignment_spec.get("stages", [])}
     if is_compiler_progress(course.assignment_spec):
         valid_stages.update({"lab1", "lab2", "lab3", "design1", "design2", "design3", "design4"})
@@ -498,6 +542,8 @@ async def create_batch_analyses(
     course = store.get_course(course_id)
     if not course:
         raise HTTPException(404, "课程不存在")
+    if course.assignment_spec.get("evaluation_mode") == WELLBEING_MODE:
+        raise HTTPException(400, "本课程使用情景问答，请从课程页进入练习。")
     try:
         entries = TypeAdapter(list[BatchStudentInput]).validate_json(students)
     except ValidationError as exc:
@@ -589,17 +635,37 @@ def _create_interview(session_id: str, payload: InterviewCreate) -> AnalysisResp
         raise HTTPException(404, "分析不存在")
     if source.status != "completed" or not source.result:
         raise HTTPException(409, "作业分析完成后才能开始独立问答")
-    prepared = refine_report_plan(source.result, config_store.read_private())
-    if prepared is not source.result:
-        source = store.update_result(source.id, prepared) or source
-        _save_markdown_if_enabled(source.id)
+    if payload.scripted_demo:
+        if source.id != _compiler_demo_source().id:
+            raise HTTPException(404, "此分析没有配置演示脚本。")
+        snapshot = analysis_snapshot(source.result)
+        question = next((q for q in snapshot.get("question_plan", [])
+                         if q.get("stage_id") == "phase1" and q.get("task_id") == "p1-lexer"), None)
+        if question is None:
+            raise HTTPException(409, "示例报告缺少阶段一的作业证据。")
+        question = dict(question, question=COMPILER_DEMO_QUESTION, question_type="open", options=[],
+                        correct_option=None, guidance_choices=[], follow_up_when_insufficient=[],
+                        learning_goal="先读全标识符，再用完整单词查关键字表")
+        question.pop("reflection_follow_up", None)
+        snapshot["question_plan"] = [question]
+        policy = snapshot["interview_policy"]
+        policy.pop("classroom_check", None)
+        policy.update(min_dialogue_rounds=0, max_dialogue_rounds=0)
+        snapshot["scripted_demo"] = True
+    else:
+        prepared = refine_report_plan(source.result, config_store.read_private())
+        if prepared is not source.result:
+            source = store.update_result(source.id, prepared) or source
+            _save_markdown_if_enabled(source.id)
+        snapshot = analysis_snapshot(source.result)
     interview = ReportSession(course_id=source.course_id, student_user_id=source.student_user_id,
         student_name=source.student_name, student_number=source.student_number, batch_id=source.batch_id,
         source_analysis_id=source.id, save_markdown=source.save_markdown if payload.save_markdown is None else payload.save_markdown,
         round_state="ready", course_name=source.course_name, assignment_name=source.assignment_name,
         assignment_requirements=source.assignment_requirements, original_filename=source.original_filename,
         stored_path=source.stored_path, stage_id=source.stage_id, submission_files=copy.deepcopy(source.submission_files),
-        assignment_spec=copy.deepcopy(source.assignment_spec), status="completed", result=analysis_snapshot(source.result))
+        assignment_spec=copy.deepcopy(source.assignment_spec), status="completed",
+        result=snapshot)
     store.add(interview)
     _save_markdown_if_enabled(interview.id)
     return AnalysisResponse(session=_summary(store.get(interview.id)), result=interview.result)
@@ -720,11 +786,16 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
         await websocket.send_json({"type": "error", "message": "请先等待报告分析完成"})
         await websocket.close()
         return
+    await _run_voice_qa(websocket, session_id, config_store.read_private(), session=session)
 
+
+async def _run_voice_qa(
+    websocket: WebSocket, session_id: str, config: SystemConfigIn, *,
+    session: ReportSession | None = None, wellbeing: WellbeingInterview | None = None,
+) -> None:
     independent = bool(getattr(session, "source_analysis_id", None))
 
-    result = session.result
-    config = config_store.read_private()
+    result = with_classroom_question(session.result) if session is not None else {}
     question_plan = result.get("question_plan") or []
     previous_assessment = result.get("final_assessment") or {}
     policy_version = result.get("interview_policy", {}).get("plan_version", 0)
@@ -739,13 +810,14 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
     coach = DialogueCoach(config) if adaptive_policy and planned else None
     if coach:
         planned = ConversationalInterview(question_plan, coach, result)
+    driver = wellbeing or planned
     system_prompt = build_realtime_system_prompt(
-        str(result.get("voice_qa_prompt") or ""), question_plan, controlled=planned is not None)
+        str(result.get("voice_qa_prompt") or ""), question_plan, controlled=driver is not None)
     if planned:
         budget.max_questions = len(planned.plan) * 4
     round_id = session_id if independent else uuid4().hex
     round_started_at = datetime.now().isoformat()
-    relay_audio = planned is None
+    relay_audio = driver is None
     pending_prompt = ""
     controlled_ended = False
     relay_reply_id = ""
@@ -759,9 +831,9 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
     voice_claimed = False
 
     async def send_text(payload: dict) -> None:
-        voice_messages.append(dict(role="teacher" if payload["type"] == "model_text" else "student",
-                                   text=payload["text"], created_at=datetime.now().isoformat()))
         if independent:
+            voice_messages.append(dict(role="teacher" if payload["type"] == "model_text" else "student",
+                                       text=payload["text"], created_at=datetime.now().isoformat()))
             await asyncio.to_thread(store.patch_evaluation, session_id, {"voice_transcript": list(voice_messages)})
         await websocket.send_json(payload)
 
@@ -770,6 +842,8 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
 
     def persist_records() -> list[dict]:
         nonlocal records_saved, saved_records
+        if session is None:
+            return []
         if records_saved:
             return saved_records
         records = transcript.records()
@@ -824,6 +898,8 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
                 else:
                     store.patch_evaluation(session_id, round_state="running")
                 voice_claimed = True
+                if result is not session.result:
+                    store.patch_evaluation(session_id, {key: result[key] for key in ("question_plan", "classroom_check")})
         await client.connect()
         await websocket.send_json(
             {
@@ -834,14 +910,18 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
                 "connection_ms": getattr(client, "connection_ms", 0),
             }
         )
-        if planned:
-            pending_prompt = ("你好，我们围绕你报告里的设计、亮点和待改进之处聊一聊，也请说说你亲自验证过什么。"
-                              if policy_version >= 6 else "你好，我们结合你当前提交的编译器，按阶段聊一聊处理思路。") + planned.start()
-            budget.questions_asked = planned.questions_asked
+        if driver:
+            intro = ("你好，先聊一道课堂上的小问题，再聊聊你的作业。" if policy_version >= 10 else
+                              "你好，我们围绕你报告里的设计、亮点和待改进之处聊一聊，也请说说你亲自验证过什么。"
+                              if policy_version >= 6 else "你好，我们结合你当前提交的编译器，按阶段聊一聊处理思路。")
+            if result.get("scripted_demo"):
+                intro = "你好，我们来聊聊你在报告里演示的词法分析。"
+            pending_prompt = ("" if wellbeing else intro) + driver.start()
+            budget.questions_asked = driver.questions_asked
             transcript.turns.append(DialogTurn(question=pending_prompt, answer=""))
             await send_text({"type": "model_text", "text": pending_prompt, "ended": False})
             await client.say_hello(pending_prompt)
-            await websocket.send_json({"type": "interview_progress", **planned.progress()})
+            await websocket.send_json({"type": "interview_progress", **driver.progress()})
         else:
             await client.chat_text_query("请按照系统提示词开始本次课程报告语音问答，只说一句简短开场，然后提出第一个问题。")
 
@@ -884,7 +964,7 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
                     continue
 
                 event = response.get("event")
-                if planned:
+                if driver:
                     if event == 350:
                         # The provider may also generate a free-form response.
                         # Only our explicit TTS text is sent to the browser.
@@ -899,7 +979,7 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
                         if controlled_ended:
                             stop_event.set()
                             break
-                        await websocket.send_json({"type": "interview_progress", **planned.progress()})
+                        await websocket.send_json({"type": "interview_progress", **driver.progress()})
                         relay_audio = False
                     elif event == 450 and not controlled_ended:
                         interruptions += 1
@@ -907,18 +987,32 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
                         await websocket.send_json({"type": "interrupted"})
                     elif event in {451, 452, 453, 459} and not controlled_ended:
                         transcript.absorb_text(event, payload_msg)
+                        if event == 459 and is_thinking_pause(transcript.current_user_text):
+                            # A request for thinking time is part of the raw
+                            # conversation, not an answer or a reason to advance.
+                            text = transcript.current_user_text.strip()
+                            transcript.current_user_text = ""
+                            await send_text({"type": "user_text", "text": text})
+                            await websocket.send_json({"type": "listening", "message": "正在等待你继续回答，可以慢慢想"})
+                            continue
                         user_text = transcript.finalize_event(event)
                         if user_text:
                             await send_text(user_text)
-                            if adaptive_policy:
-                                await websocket.send_json({"type": "thinking", "message": "正在结合你的回答继续交流"})
+                            if wellbeing:
+                                await websocket.send_json({"type": "thinking", "message": "正在根据你的回答继续交流"})
+                                next_question = await wellbeing.answer_interactively(user_text["text"])
+                            elif adaptive_policy:
+                                if not planned.reflection_active:
+                                    await websocket.send_json({"type": "thinking", "message": "正在结合你的回答继续交流"})
                                 next_question = await planned.answer_interactively(user_text["text"])
                             else:
                                 next_question = planned.answer(user_text["text"])
-                            await websocket.send_json({"type": "interview_progress", **planned.progress()})
-                            budget.questions_asked = planned.questions_asked
+                            await websocket.send_json({"type": "interview_progress", **driver.progress()})
+                            budget.questions_asked = driver.questions_asked
                             controlled_ended = next_question is None
-                            pending_prompt = next_question or (getattr(planned, "closing_feedback", "") + DIALOG_DONE_PHRASE)
+                            pending_prompt = next_question or (
+                                wellbeing.closing_feedback if wellbeing else getattr(planned, "closing_feedback", "") + DIALOG_DONE_PHRASE
+                            )
                             if next_question:
                                 transcript.turns.append(DialogTurn(question=next_question, answer=""))
                             await send_text({"type": "model_text", "text": pending_prompt, "ended": controlled_ended})
@@ -978,9 +1072,16 @@ async def voice_qa_websocket(websocket: WebSocket, session_id: str) -> None:
         voice_finished = True
         if isinstance(session, ReportSession):
             store.patch_evaluation(session_id, round_state="finished")
-        await websocket.send_json({"type": "done", "records": records,
-                                   "reason": ("planned_complete" if planned.index >= len(planned.plan) else "user_stopped")
-                                   if planned else "question_limit" if budget.reached else "finished"})
+        if wellbeing:
+            reason = "planned_complete" if controlled_ended else "user_stopped"
+        elif planned:
+            reason = "planned_complete" if planned.index >= len(planned.plan) else "user_stopped"
+        else:
+            reason = "question_limit" if budget.reached else "finished"
+        done = {"type": "done", "records": records, "reason": reason}
+        if wellbeing and controlled_ended and wellbeing.report:
+            done["wellbeing_report"] = wellbeing.report
+        await websocket.send_json(done)
     except (RealtimeConfigError, EvaluationUnavailable) as exc:
         if independent and voice_claimed:
             store.patch_evaluation(session_id, {"_voice_error": str(exc)})

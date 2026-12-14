@@ -40,10 +40,14 @@ async def run(session_id: str) -> None:
     coach = DialogueCoach(config)
     cases = []
     try:
-        for focus, answer in [('strength','我选第一项，是为了避免关键字被当成普通变量名，我会分别输入两类名字来核对。'),
+        for focus, answer in [('design','我这样设计是为了避免关键字被当成普通变量名，我会分别输入两类名字来核对。'),
                               ('gap','这里我还不太清楚，你能给一个简单的例子吗？'),
                               ('ai_reflection','我没有用AI，主要对照课件自己写。我试了正常输入，但有些边界情况还没验证。')]:
-            question = next(q for q in analysis['question_plan'] if q.get('interview_focus') == focus)
+            if focus == 'ai_reflection':
+                base=analysis['question_plan'][-1]
+                question=dict(base,interview_focus=focus,question=base.get('reflection_follow_up') or base['question'],question_type='open',options=[],correct_option=None)
+            else:
+                question = next(q for q in analysis['question_plan'] if q.get('interview_focus') == focus)
             reply = await coach.respond(question=question, history=[dict(role='assistant',content=render_main(question)),
                 dict(role='user',content=answer)], evidence=coaching_evidence(question,analysis), interactions=0, must_advance=False)
             assert reply.question
@@ -64,7 +68,7 @@ async def run(session_id: str) -> None:
     assert partial_grade['reflection']['assessment_status'] == 'not_assessed'
     print(json.dumps(dict(partial_status=partial_grade['status'],reflection=partial_grade['reflection']['assessment_status']),ensure_ascii=False),flush=True)
 
-    # Exercise the complete 21-question directory and dimension citations with
+    # Exercise the complete current question directory and dimension citations with
     # explicitly synthetic answers, not scores written to an actual student row.
     full = deepcopy(analysis)
     full_records, events = [], []
@@ -77,6 +81,11 @@ async def run(session_id: str) -> None:
         rid = f'synthetic_{index:02}'
         full_records.append(dict(id=rid,question=q['question'],answer=answer))
         events.append(dict(record_id=rid,question_id=q['id'],category=q['category'],kind='main',assistance='none',answer=answer))
+    if full['question_plan'][-1].get('reflection_follow_up'):
+        last=full['question_plan'][-1]
+        answer='AI帮我比较思路，最终取舍由我作出。我用自己的样例检查建议，并修改了不符合预期的部分。'
+        full_records.append(dict(id='synthetic_reflection',question=last['reflection_follow_up'],answer=answer))
+        events.append(dict(record_id='synthetic_reflection',question_id=last['id'],category='ai_experience',kind='dialogue',assistance='none',answer=answer))
     full['interview_evidence'] = events
     full_grade = await asyncio.to_thread(summarize_voice_qa, **common, file_path=source.stored_path,
         report_analysis=full,qa_records=full_records,config=config)

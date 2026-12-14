@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from backend.app.models import SystemConfigIn
 from backend.app.services.assessment import compiler_coverage_threshold, finalize_assessment, validate_analysis
 from backend.app.services.prompt_context import recorded_coverage
+from backend.app.services.review_bundle import ReviewCache, consolidate_reviews
 from backend.app.services.prompt_templates import (
     TRUST_BOUNDARY, build_report_analysis_prompt, build_review_prompt,
     build_voice_prompt, build_voice_qa_summary_prompt, complete_question_plan,
@@ -122,9 +124,11 @@ def _manifest(file_path: Path, submission_files: list[dict] | None) -> list[dict
 def analyze_report_file(*, file_path: Path, student_name: str, course_name: str, assignment_name: str,
                         assignment_requirements: str = "", config: SystemConfigIn,
                         submission_files: list[dict] | None = None, assignment_spec: dict | None = None,
-                        stage_id: str = "all", progress_callback: Callable[[dict], None] | None = None) -> dict[str, Any]:
+                        stage_id: str = "all", progress_callback: Callable[[dict], None] | None = None,
+                        review_cache_dir: Path | None = None) -> dict[str, Any]:
     started = time.monotonic()
     client = _client(config)
+    cache = ReviewCache(review_cache_dir)
     spec = assignment_spec or {}
     manifest = _manifest(file_path, submission_files)
     reviews: list[dict] = []
@@ -166,6 +170,17 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
 
     def review_job(job: dict) -> dict:
         item = job["item"]
+        content_hash = cache.key(job['block']) if job['block'] is not None else hashlib.sha256(Path(item['stored_path']).read_bytes()).hexdigest()
+        key = cache.key(dict(version=1, kind='file', prompt=review_prompt, trust=TRUST_BOUNDARY,
+            file=item['name'], content=content_hash, chunk=job['chunk'], chunks=job['chunks'],
+            document=job['document'], text_model=config.dashscope_text_model, code_model=config.dashscope_code_model))
+        cached = cache.read(key)
+        if cached:
+            try:
+                reviewed = FileReview.model_validate(cached).model_dump()
+                return dict(file=item['name'], chunk=job['chunk'], **reviewed)
+            except (ValueError, TypeError):
+                pass
         document_id = None
         try:
             if job["document"]:
@@ -180,6 +195,7 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
             model = config.dashscope_text_model if document_id else config.dashscope_code_model
             reviewed = _json_completion(client, model, messages,
                                        lambda d: FileReview.model_validate(d).model_dump(), max_tokens=6000)
+            cache.write(key, reviewed)
             return dict(file=item["name"], chunk=job["chunk"], **reviewed)
         finally:
             if document_id:
@@ -192,7 +208,6 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
     ordered_reviews: dict[int, dict] = {}
     remaining = {item["name"]: len([job for job in jobs if job["item"]["name"] == item["name"]])
                  for item in manifest if item["kind"] != "excluded"}
-    review_chars = 0
     with ThreadPoolExecutor(max_workers=REVIEW_WORKERS, thread_name_prefix="submission-review") as pool:
         futures = {pool.submit(review_job, job): index for index, job in enumerate(jobs)}
         try:
@@ -200,9 +215,6 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
                 index = futures[future]
                 reviewed = future.result()
                 ordered_reviews[index] = reviewed
-                review_chars += len(json.dumps(reviewed, ensure_ascii=False))
-                if review_chars > MAX_REVIEW_CHARS:
-                    raise SubmissionError("联合审查记录过长，请精简重复材料后重试；系统不会省略已分析材料。")
                 remaining[reviewed["file"]] -= 1
                 progress("reviewing", completed_files=sum(value == 0 for value in remaining.values()),
                          completed_chunks=len(ordered_reviews), total_chunks=len(jobs), last_file=reviewed["file"])
@@ -215,6 +227,10 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
     reviews = [ordered_reviews[index] for index in range(len(jobs))]
     review_elapsed = time.monotonic() - started
     progress("synthesizing", completed_files=total_files, completed_chunks=len(jobs), total_chunks=len(jobs))
+    synthesis_reviews, consolidation = consolidate_reviews(reviews, limit=MAX_REVIEW_CHARS, client=client,
+        model=config.dashscope_code_model, complete=_json_completion, cache=cache, workers=REVIEW_WORKERS,
+        on_batch=lambda done, total: progress('synthesizing', completed_files=total_files,
+            completed_chunks=len(jobs), total_chunks=len(jobs), consolidation_completed=done, consolidation_total=total))
 
     prompt = build_report_analysis_prompt(student_name=student_name, course_name=course_name,
                 assignment_name=assignment_name, assignment_requirements=assignment_requirements,
@@ -226,7 +242,7 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
     analysis = _json_completion(client, config.dashscope_code_model, [
         {"role": "system", "content": TRUST_BOUNDARY},
         {"role": "user", "content": prompt + "\n完整文件清单：" + json.dumps(public_files(manifest), ensure_ascii=False) +
-         "\n全部文件审查记录：" + json.dumps(reviews, ensure_ascii=False) + source_evidence},
+         "\n全部文件审查记录：" + json.dumps(synthesis_reviews, ensure_ascii=False) + source_evidence},
     ], lambda d: validate_analysis(d, spec, stage_id), max_tokens=16_000)
     progress_mode = analysis.get("grading_policy", {}).get("version") == 2
     analysis["question_plan"] = complete_question_plan(analysis["question_plan"], course_name, progress_mode=progress_mode)
@@ -235,6 +251,8 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
         required_high_priority_completed=True, max_follow_ups_per_question=1, max_questions=10)
     analysis["file_coverage"] = coverage
     analysis["file_reviews"] = reviews
+    if consolidation['levels']:
+        analysis['review_summaries'] = synthesis_reviews
     if spec.get("interview", {}).get("plan_version", 0) >= 6:
         from backend.app.services.assessment import compiler_question_plan
         from backend.app.services.report_interview import refine_report_plan
@@ -247,6 +265,7 @@ def analyze_report_file(*, file_path: Path, student_name: str, course_name: str,
                              elapsed_seconds=round(time.monotonic() - started, 2),
                              joint_source_characters=len(joint_text) if include_joint_source else 0,
                              analysis_mode="全部可读内容静态审查，未执行学生程序；文档解析质量需结合证据核实")
+    analysis['_meta']['review_consolidation'] = consolidation
     return analysis
 
 

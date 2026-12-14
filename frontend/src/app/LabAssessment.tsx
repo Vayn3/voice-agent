@@ -5,8 +5,8 @@ export function CourseRequirements({ course }: { course: CourseSummary }) {
     <p><strong>任课教师：</strong>{course.teacher_name || "未填写"}</p>
     {course.assignment_spec?.evaluation_mode === "compiler_progress" && <>
       <p>一次提交当前项目版本，自动识别四个阶段的进度。实验1、2归阶段一，实验3归阶段二，阶段三、四相当于实验4、5。</p>
-      <p>基本实现阶段三以90分、阶段四以95分为作业基准，再结合理论掌握、自己的代码熟悉度和AI验证反思调整。未完成的后续阶段不平均扣分。</p>
-      <p>每个已实现或部分实现阶段5–6个逻辑主问题。每题后围绕你的回答交流2–3轮，用例子、反例或线索帮助发现问题；延伸交流不计主问题，必要时才给选择题。</p>
+      <p>基本实现阶段三以90分、阶段四以95分为作业基准，再结合理论掌握、自己作业与方法的熟悉度和AI验证反思调整。未完成的后续阶段不平均扣分。</p>
+      <p>每轮先从课件题库随机抽1道简单课堂题，再聊已确认完成的阶段，每阶段1个作业主问题。完成前两阶段共2道作业题，完成四阶段共4道，另加课堂题1道。用白话聊采用的方法，少问代码，重点发现还不懂的地方。讲清楚就换题，需要帮助时最多延伸2轮，AI反思融入末题。答题停顿等待约4秒，说“让我想一下”可继续思考。</p>
     </>}
     {course.assignment_spec?.stages?.map((stage) => <details key={stage.id}>
       <summary>{stage.name}</summary>
@@ -30,7 +30,7 @@ export function LabAssessment({ result }: { result: AnalysisResult | null | unde
       <h3>实验完成度与实现分析</h3>
       {result.stage_progress ? <>
         <p><strong>识别进度：{result.stage_progress.stage_name}</strong> · 作业基准 {result.stage_progress.baseline_score}/100</p>
-        <p className="hint">{result.stage_progress.note} 最终建议分结合理论、代码熟悉度和AI反思。</p>
+        <p className="hint">{result.stage_progress.note} 最终建议分结合理论、自己作业与方法的熟悉度和AI反思。</p>
       </> : <p className="hint">评价范围：{result.scoring_scope} · 必做任务粗略完成度：{result.preliminary_assignment_score ?? "待核实"}/100。最终评分结合语音答辩表现。</p>}
       {result.stage_assessments.map((stage) => <details key={stage.stage_id} open={!result.stage_progress || stage.tasks.some(task => task.status === "met" || task.status === "partial")}>
         <summary>{stage.stage_name} · {stage.completion_score}/100</summary>

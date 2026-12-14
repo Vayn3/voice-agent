@@ -36,6 +36,7 @@ DEFAULT_MODEL_VERSION = "1.2.1.1"
 OUTPUT_SAMPLE_RATE = 24000
 CHANNELS = 1
 RECV_TIMEOUT = int(os.getenv("VOLC_REALTIME_RECV_TIMEOUT", "120"))
+ASR_END_WINDOW_MS = max(500, min(50_000, int(os.getenv("VOLC_REALTIME_END_WINDOW_MS", "4000"))))
 DIALOG_DONE_PHRASE = "好的，我的问题问完了"
 MAX_SYSTEM_ROLE_BYTES = 8_000
 CONTROLLED_VOICE_PROMPT = (
@@ -224,6 +225,14 @@ def is_dialog_done(text: str) -> bool:
     return DIALOG_DONE_PHRASE in normalized
 
 
+def is_thinking_pause(text: str) -> bool:
+    import re
+    return bool(re.fullmatch(r"(?:[嗯呃唔]+|[嗯呃唔]*(?:(?:我|让我|容我)?(?:再)?(?:想想|想一下|想一想|思考一下|思考一会儿?)|"
+        r"(?:请|先|稍微)?(?:等一下|等我一下|等等|等一会儿?|稍等)(?:我想想|我想一下)?|"
+        r"(?:请)?给我(?:一点|点)时间|我还在(?:想|思考)))",
+        re.sub(r"[\s，。！？,.!?]", "", text)))
+
+
 def build_realtime_system_prompt(base_prompt: str, question_plan: Any, *, controlled: bool = False) -> str:
     if controlled:
         # The backend owns every question and teaching reply. Report contexts,
@@ -240,9 +249,9 @@ def build_realtime_system_prompt(base_prompt: str, question_plan: Any, *, contro
 
 请严格使用上面的提问计划主动主持语音问答。你需要：
 1. 开场后一次只提出一个问题，等待学生回答。
-2. 按教师题单每个有实现证据的阶段问5至6个主问题，选择题和具体开放题约各半；选择题完整读出选项但不提前给答案。以朴素语言考察总体逻辑，不考函数名或行号。主问题和提示分别计数。
+2. 严格按教师题单的次序与数量提问，不自行增加。题单有课堂检查时先问课堂题，再聊已确认阶段的作业；课堂题不占阶段主问题数。AI使用与独立验证融入最后一题的延伸，不另加主问题。用白话聊采用的方法和基本道理，帮助发现还不懂的地方，少问或不问代码。选择题完整读出选项但不提前给答案，主问题和提示分别计数。
 3. 不要询问与报告、课程或作业无关的个人信息。
-4. 每个主问题后围绕学生实际回答继续2至3轮温和互动。反馈必须回应具体说法，再用一个小例子、反例、线索或小问题帮助学生思考，不能只说“好的”就换题。不强制读固定选项，必要时才给选择题。
+4. 讲清楚就简短反馈并换题，不懂时用小例子、类比或二选一提示，最多2轮延伸。反馈回应实际说法，帮助指出卡住的道理和一个可自己做的小练习。不只说“好的”，也不因答得好而反复加题。
 5. 围绕该学生报告中的亮点、设计取舍、不足与反思改进，穿插少量相关原理和AI验证。报告声称但未验证的设计仅作核实，不能认定已实现；未提到或明确未实现的阶段不补问。课程感受和建议自愿。
 6. 完成当前阶段主问题计划后结束，延伸交流不计入主问题，不能因此提前截断。记录独立回答与受帮助后回答的区别，不把选对选项等同完全掌握；明确回答不会也算收到回答。
 7. 语气自然，反馈简短。结束时单独说出固定结束语“{DIALOG_DONE_PHRASE}”，不再继续提问。以上题数与追问上限优先于旧提示词中可能残留的补问要求。
@@ -353,7 +362,7 @@ class RealtimeDialogClient:
     async def start_session(self) -> None:
         self._validate_prompt_size()
         request_params = {
-            "asr": {"extra": {"end_smooth_window_ms": 1500}},
+            "asr": {"extra": {"end_smooth_window_ms": ASR_END_WINDOW_MS, "enable_custom_vad": True}},
             "tts": {
                 "speaker": SPEAKER,
                 "audio_config": {

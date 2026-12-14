@@ -1,0 +1,11 @@
+{
+  "id": "PSY2026",
+  "name": "大学生心理教育课",
+  "teacher_name": "默认老师",
+  "owner_username": "teacher",
+  "assignment_name": "期末压力与校园求助",
+  "assignment_requirements": "扮演虚构学生小林，用麦克风与智能体交流期末压力、情绪变化、睡眠、学习、应对方法和支持资源。完成后阅读课堂反馈报告，了解可以采取的校园求助步骤。",
+  "assignment_spec": {
+    "evaluation_mode": "wellbeing_demo"
+  }
+}

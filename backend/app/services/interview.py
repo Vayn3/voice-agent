@@ -31,6 +31,7 @@ class PlannedInterview:
         self.index = 0
         self.follow_ups_used = 0
         self.main_questions_asked = 0
+        self.classroom_questions_asked = 0
         self.follow_up_questions_asked = 0
         self.questions_asked = 0
         self.answer_events: list[dict] = []
@@ -40,11 +41,18 @@ class PlannedInterview:
     def progress(self) -> dict:
         question = self.plan[min(self.index, len(self.plan) - 1)] if self.plan else {}
         sid = question.get("stage_id", "")
-        return dict(main_questions_asked=self.main_questions_asked, total_main_questions=len(self.plan),
+        global_reflection = question.get("interview_focus") == "ai_reflection"
+        def same_group(item):
+            return ((item.get("interview_focus") == "ai_reflection") if global_reflection else
+                    item.get("stage_id", "") == sid and item.get("interview_focus") != "ai_reflection")
+        classroom_count = sum(q.get("interview_focus") == "classroom_check" for q in self.plan)
+        return dict(main_questions_asked=self.main_questions_asked, total_main_questions=len(self.plan) - classroom_count,
+                    classroom_questions_asked=self.classroom_questions_asked, total_classroom_questions=classroom_count,
+                    question_source="classroom" if question.get("interview_focus") == "classroom_check" else "report",
                     follow_up_questions_asked=self.follow_up_questions_asked, questions_asked=self.questions_asked,
-                    stage_id=sid, stage_name=question.get("stage_name", ""),
-                    stage_main_questions=sum(q.get("stage_id", "") == sid for q in self.plan),
-                    stage_main_questions_asked=sum(q.get("stage_id", "") == sid for q in self.plan[:self.index + 1]),
+                    stage_id=sid, stage_name="全局AI使用与独立验证反思" if global_reflection else question.get("stage_name", ""),
+                    stage_main_questions=sum(same_group(q) for q in self.plan),
+                    stage_main_questions_asked=sum(same_group(q) for q in self.plan[:self.index + 1]),
                     question_kind=self.kind, question_id=question.get("id", ""),
                     follow_ups_this_question=self.follow_ups_used, max_follow_ups_per_question=3,
                     follow_ups_count_as_main=False)
@@ -52,11 +60,16 @@ class PlannedInterview:
     def _issue_main(self, transition: str = "") -> str:
         question = self.plan[self.index]
         self.kind = "main"
-        self.main_questions_asked += 1
+        if question.get("interview_focus") == "classroom_check":
+            self.classroom_questions_asked += 1
+        else:
+            self.main_questions_asked += 1
         self.questions_asked += 1
         stage_number = sum(q.get("stage_id", "") == question.get("stage_id", "") for q in self.plan[:self.index + 1])
         stage_label = {"phase1": "阶段一", "phase2": "阶段二", "phase3": "阶段三", "phase4": "阶段四"}.get(question.get("stage_id"), "")
-        self.last_prompt = f"{transition}{stage_label}，第{stage_number}个主问题。{render_main(question)}"
+        label = ("最后聊聊AI使用与独立验证。" if question.get("interview_focus") == "ai_reflection" else
+                 f"{stage_label}，第{stage_number}个主问题。")
+        self.last_prompt = f"{transition}{label}{render_main(question)}"
         return self.last_prompt
 
     def start(self) -> str:

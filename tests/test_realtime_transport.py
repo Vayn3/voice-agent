@@ -31,9 +31,17 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
         payload_length = int.from_bytes(packet[offset:offset+4], 'big')
         payload = json.loads(gzip.decompress(packet[offset+4:offset+4+payload_length]))
         self.assertEqual(payload['dialog']['system_role'], prompt)
+        self.assertEqual(payload['asr']['extra']['end_smooth_window_ms'],4000)
+        self.assertTrue(payload['asr']['extra']['enable_custom_vad'])
         self.assertNotIn('private-', json.dumps(payload))
         self.assertEqual(len(plan), 24)
         self.assertIn('private-report-fact', plan[0]['report_context']['implementation_details'])
+
+    def test_thinking_requests_are_not_mistaken_for_complete_answers(self):
+        for text in ['嗯，','让我想一下。','我再想想','稍等我想一下','嗯，我想想','请给我一点时间','等我一下','我还在思考']:
+            self.assertTrue(dialog.is_thinking_pause(text),text)
+        for text in ['我不知道','我想一下，应该先进行词法分析，因为要识别记号','我选第一项','符号表保存变量信息']:
+            self.assertFalse(dialog.is_thinking_pause(text),text)
 
     async def test_utf8_budget_blocks_network_and_serialization_before_send(self):
         client = dialog.RealtimeDialogClient(system_prompt='中' * (dialog.MAX_SYSTEM_ROLE_BYTES // 3 + 1), config=SystemConfigIn())

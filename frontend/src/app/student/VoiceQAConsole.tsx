@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createInterview, createVoiceQASummary, voiceQAWebSocketUrl } from "@/lib/api";
+import { createInterview, createVoiceQASummary, voiceQAWebSocketUrl, wellbeingVoiceWebSocketUrl } from "@/lib/api";
 import type { AnalysisResponse, VoiceMessage } from "@/types/api";
 import { VoiceAudio, type VoiceAudioStats } from "@/lib/voice-audio";
 
@@ -15,25 +15,39 @@ type InterviewProgress = {
   follow_ups_this_question: number;
   question_kind: "main" | "hint" | "dialogue";
   interaction_style?: string;
+  max_dialogue_rounds?: number;
+  question_source?: "classroom" | "report";
+  classroom_questions_asked?: number;
+  total_classroom_questions?: number;
+};
+
+type WellbeingReport = {
+  observations: { label: string; quote: string | null }[];
+  conclusion: string;
+  next_step: string;
 };
 
 export function VoiceQAConsole({
   sessionId,
+  courseId,
   summary,
   onSummary,
   onRoundCreated,
   onBusyChange,
   initialMessages,
+  scriptedDemo = false,
+  followPage = true,
   defaultSaveMarkdown = false,
   disabled = false
-}: {
-  sessionId: string;
-  summary: string;
-  onSummary: (roundId?: string) => Promise<void>;
+}: ({ sessionId: string; courseId?: never; onSummary?: (roundId?: string) => Promise<void> }
+  | { courseId: string; sessionId?: never; onSummary?: never }) & {
+  summary?: string;
   onRoundCreated?: (round: AnalysisResponse) => void;
   onBusyChange?: (busy: boolean) => void;
   initialMessages?: VoiceMessage[];
   defaultSaveMarkdown?: boolean;
+  scriptedDemo?: boolean;
+  followPage?: boolean;
   disabled?: boolean;
 }) {
   const [running, setRunning] = useState(false);
@@ -41,7 +55,7 @@ export function VoiceQAConsole({
   const [status, setStatus] = useState(summary ? "已有问答总结，可以再次开始语音问答" : "等待开始");
   const [messages, setMessages] = useState<VoiceMessage[]>(initialMessages || []);
   const [saveMarkdown, setSaveMarkdown] = useState(defaultSaveMarkdown);
-  const roundSessionRef = useRef(sessionId);
+  const roundSessionRef = useRef(sessionId ?? "");
   const [followLatest, setFollowLatest] = useState(true);
   const voiceLogRef = useRef<HTMLDivElement | null>(null);
   const voiceContentRef = useRef<HTMLDivElement | null>(null);
@@ -56,6 +70,8 @@ export function VoiceQAConsole({
   const [audioStats, setAudioStats] = useState<VoiceAudioStats | null>(null);
   const [questionsAsked, setQuestionsAsked] = useState(0);
   const [interviewProgress, setInterviewProgress] = useState<InterviewProgress | null>(null);
+  const [wellbeingReport, setWellbeingReport] = useState<WellbeingReport | null>(null);
+  const isDemo = !!courseId || scriptedDemo;
 
   useEffect(() => () => cleanupVoiceQA(), []);
   useEffect(() => { onBusyChange?.(running || summarizing); }, [running, summarizing, onBusyChange]);
@@ -71,13 +87,12 @@ export function VoiceQAConsole({
     const end = voiceEndRef.current;
     if (!log || !end || !voiceContentRef.current?.querySelector(".voice-line")) return;
     log.scrollTop = log.scrollHeight;
-    // Follow the transcript in both its own scroll area and the page viewport.
-    end.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "auto" });
+    if (followPage) end.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "auto" });
   }
 
   useLayoutEffect(() => {
     if (followLatest) scrollToLatest();
-  }, [messages, followLatest, interviewProgress]);
+  }, [messages, followLatest, interviewProgress, followPage]);
 
   useEffect(() => {
     if (!followLatest) return;
@@ -102,7 +117,7 @@ export function VoiceQAConsole({
       window.visualViewport?.removeEventListener("resize", follow);
       document.removeEventListener("visibilitychange", follow);
     };
-  }, [followLatest]);
+  }, [followLatest, followPage]);
 
   async function startVoiceQA() {
     if (activeRef.current || disabled) return;
@@ -113,17 +128,20 @@ export function VoiceQAConsole({
     setAudioStats(null);
     setQuestionsAsked(0);
     setInterviewProgress(null);
-    setStatus("正在复用作业分析，准备本轮报告答辩重点");
+    setWellbeingReport(null);
+    setStatus(isDemo ? "正在准备实时语音问答" : "正在复用作业分析，准备本轮报告答辩重点");
     setRunning(true);
     endingRef.current = false;
     drainingRef.current = false;
     readyRef.current = false;
 
     try {
-      const round = await createInterview(sessionId, saveMarkdown);
-      if (generation !== generationRef.current) return;
-      roundSessionRef.current = round.session.id;
-      onRoundCreated?.(round);
+      if (sessionId) {
+        const round = await createInterview(sessionId, saveMarkdown, scriptedDemo);
+        if (generation !== generationRef.current) return;
+        roundSessionRef.current = round.session.id;
+        onRoundCreated?.(round);
+      }
       setStatus("正在连接实时语音服务");
       const audio = await VoiceAudio.create(setAudioStats);
       if (generation !== generationRef.current) { audio.close(); return; }
@@ -135,7 +153,8 @@ export function VoiceQAConsole({
       return;
     }
 
-    const websocket = new WebSocket(voiceQAWebSocketUrl(roundSessionRef.current));
+    const url = courseId ? wellbeingVoiceWebSocketUrl(courseId) : voiceQAWebSocketUrl(roundSessionRef.current);
+    const websocket = new WebSocket(url);
     websocket.binaryType = "arraybuffer";
     wsRef.current = websocket;
 
@@ -163,16 +182,18 @@ export function VoiceQAConsole({
         const payload = JSON.parse(event.data);
         if (payload.type === "ready") {
           readyRef.current = true;
-          setStatus("对话已连接，我们一起聊聊你的实现思路");
+          setStatus(courseId ? "对话已连接，请听完问题后用麦克风回答" : "对话已连接，我们一起聊聊你的实现思路");
         } else if (payload.type === "audio_start") {
           readyRef.current = true;
-          setStatus("我们继续聊，你也可以随时补充或说“跳过”");
+          setStatus(endingRef.current && isDemo ? "正在播放本轮反馈" : "我们继续聊，你也可以随时补充或说“跳过”");
           audioRef.current?.beginTurn();
         } else if (payload.type === "thinking") {
           readyRef.current = false;
           setStatus(payload.message || "正在结合你的回答继续交流");
         } else if (payload.type === "audio_end") {
           audioRef.current?.endTurn();
+        } else if (payload.type === "listening") {
+          setStatus(payload.message || "正在等待你继续回答，可以慢慢想");
         } else if (payload.type === "interrupted") {
           audioRef.current?.interrupt();
         } else if (payload.type === "interview_progress") {
@@ -183,7 +204,7 @@ export function VoiceQAConsole({
           if (payload.ended) {
             endingRef.current = true;
             stopMicrophone();
-            setStatus("检测到问答结束，已停止麦克风，正在生成总结");
+            setStatus(isDemo ? "正在播放本轮反馈" : "检测到问答结束，已停止麦克风，正在生成总结");
           }
         } else if (payload.type === "user_text") {
           if (endingRef.current) return;
@@ -198,7 +219,12 @@ export function VoiceQAConsole({
           await audioRef.current?.drain();
           if (generation !== generationRef.current) return;
           cleanupVoiceQA();
-          await generateSummary();
+          if (isDemo) {
+            if (courseId && payload.wellbeing_report) setWellbeingReport(payload.wellbeing_report);
+            setStatus(payload.reason === "user_stopped" ? "问答已结束" : "问答已完成");
+          } else {
+            await generateSummary();
+          }
         } else if (payload.type === "error") {
           setStatus(payload.message || "实时问答出错");
           cleanupVoiceQA();
@@ -221,25 +247,27 @@ export function VoiceQAConsole({
   }
 
   async function generateSummary() {
+    const roundId = roundSessionRef.current;
+    if (!roundId || !onSummary) return;
     setSummarizing(true);
     try {
-      const payload = await createVoiceQASummary(roundSessionRef.current);
+      const payload = await createVoiceQASummary(roundId);
       setMessages((current) => [
         ...current,
         { role: "system", text: `总结已生成，共整理 ${payload.qa_records.length} 条问答记录。` }
       ]);
       setStatus("问答总结已生成");
-      await onSummary(roundSessionRef.current);
+      await onSummary(roundId);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "总结生成失败");
-      await onSummary(roundSessionRef.current).catch(() => {});
+      await onSummary(roundId).catch(() => {});
     } finally {
       setSummarizing(false);
     }
   }
 
   function stopVoiceQA() {
-    setStatus("正在结束问答并整理记录");
+    setStatus(isDemo ? "正在结束问答" : "正在结束问答并整理记录");
     endingRef.current = true;
     stopMicrophone();
     audioRef.current?.interrupt();
@@ -270,26 +298,31 @@ export function VoiceQAConsole({
 
   return (
     <div className="voice-console">
-      <label className="check-label">
-        <input type="checkbox" checked={saveMarkdown} disabled={running || summarizing}
-          onChange={(event) => setSaveMarkdown(event.target.checked)} />
-        自动将本轮分析、全部语音文字和总结评分保存为 Markdown
-      </label>
-      <p className="hint">每次开始都会新建一轮独立问答，复用已保存的作业分析。</p>
+      {!isDemo && <>
+        <label className="check-label">
+          <input type="checkbox" checked={saveMarkdown} disabled={running || summarizing}
+            onChange={(event) => setSaveMarkdown(event.target.checked)} />
+          自动将本轮分析、全部语音文字和总结评分保存为 Markdown
+        </label>
+        <p className="hint">每次开始都会新建一轮独立问答，复用已保存的作业分析。</p>
+      </>}
       <div className="voice-actions">
         <button className="primary-button" type="button" disabled={running || summarizing || disabled} onClick={startVoiceQA}>
           {running ? "问答进行中" : summary ? "再次开始实时问答" : "开始实时问答"}
         </button>
         <button className="secondary-button" type="button" disabled={!running} onClick={stopVoiceQA}>
-          结束问答并生成总结
+          {isDemo ? "结束问答" : "结束问答并生成总结"}
         </button>
       </div>
-      <p className="hint">{status}{running && !interviewProgress ? ` · 已提问 ${questionsAsked} 次` : ""}</p>
-      {interviewProgress && <div className="hint" role="status" aria-live="polite">
-        <div>{interviewProgress.stage_name} · 本阶段主问题 {interviewProgress.stage_main_questions_asked}/{interviewProgress.stage_main_questions}</div>
-        <div>全部主问题 {interviewProgress.main_questions_asked}/{interviewProgress.total_main_questions} ·
+      <p className="hint" role="status">{status}{running && !interviewProgress ? ` · 已提问 ${questionsAsked} 次` : ""}</p>
+      {interviewProgress && !scriptedDemo && <div className="hint" role="status" aria-live="polite">
+        <div>{interviewProgress.stage_name} · {interviewProgress.question_source === "classroom" ?
+          `课堂题 ${interviewProgress.classroom_questions_asked}/${interviewProgress.total_classroom_questions}` :
+          `主问题 ${interviewProgress.stage_main_questions_asked}/${interviewProgress.stage_main_questions}`}</div>
+        <div>作业主问题 {interviewProgress.main_questions_asked}/{interviewProgress.total_main_questions}
+          {!!interviewProgress.total_classroom_questions && ` · 课堂题 ${interviewProgress.classroom_questions_asked}/${interviewProgress.total_classroom_questions}`} ·
           {interviewProgress.interaction_style === "socratic" ? "延伸交流累计" : "提示题累计"} {interviewProgress.follow_up_questions_asked} 次（不计入主问题）
-          {interviewProgress.follow_ups_this_question > 0 ? ` · 本题第${interviewProgress.follow_ups_this_question}轮交流，最多3轮` : ""}</div>
+          {interviewProgress.follow_ups_this_question > 0 ? ` · 本题第${interviewProgress.follow_ups_this_question}轮交流，最多${interviewProgress.max_dialogue_rounds ?? 3}轮` : ""}</div>
       </div>}
       {audioStats && (
         <details className="hint">
@@ -323,6 +356,19 @@ export function VoiceQAConsole({
           <div ref={voiceEndRef} className="voice-log-end" aria-hidden="true" />
         </div>
       </div>
+      {wellbeingReport && <article className="brief-item" aria-label="心理健康教育反馈报告">
+        <h3>心理健康教育反馈报告</h3>
+        <p className="hint">依据本轮虚构角色自述整理，供课堂讨论和了解求助途径。</p>
+        {wellbeingReport.observations.length > 0 && <dl className="wellbeing-observations">
+          {wellbeingReport.observations.map(({ label, quote }) => <div key={label}>
+            <dt>{label}</dt><dd>{quote ? `“${quote}”` : "本轮未获取明确描述"}</dd>
+          </div>)}
+        </dl>}
+        <strong>课堂综合观察</strong>
+        <p>{wellbeingReport.conclusion}</p>
+        <strong>建议的下一步</strong>
+        <p>{wellbeingReport.next_step}</p>
+      </article>}
       {summary && (
         <div className="brief-item">
           <strong>问答总结报告</strong>

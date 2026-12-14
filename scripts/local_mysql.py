@@ -33,6 +33,7 @@ def _connect(password: str | None = None):
 
 
 def ensure_mysql() -> None:
+    port = int(os.getenv("VOICE_TA_DB_PORT", "3306"))
     try:
         with _connect():
             return
@@ -42,7 +43,7 @@ def ensure_mysql() -> None:
     try:
         with pymysql.connect(
             host=os.getenv("VOICE_TA_DB_HOST", "127.0.0.1"),
-            port=int(os.getenv("VOICE_TA_DB_PORT", "3306")),
+            port=port,
             user=os.getenv("VOICE_TA_DB_USER", "root"),
             password=os.getenv("VOICE_TA_DB_PASSWORD", "root"),
             connect_timeout=2,
@@ -63,7 +64,7 @@ def ensure_mysql() -> None:
                            stderr=subprocess.STDOUT, check=True)
     with LOG.open("a") as log:
         process = subprocess.Popen(
-            common + ["--bind-address=127.0.0.1", "--port=3306", "--mysqlx=OFF",
+            common + ["--bind-address=127.0.0.1", f"--port={port}", "--mysqlx=OFF",
                       "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci",
                       f"--pid-file={DATADIR / 'mysqld.pid'}", f"--log-error={LOG}"],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -79,7 +80,7 @@ def ensure_mysql() -> None:
                     with connection.cursor() as cursor:
                         cursor.execute("ALTER USER 'root'@'localhost' IDENTIFIED BY %s",
                                        (os.getenv("VOICE_TA_DB_PASSWORD", "root"),))
-            print("MySQL ready at 127.0.0.1:3306", flush=True)
+            print(f"MySQL ready at 127.0.0.1:{port}", flush=True)
             return
         except pymysql.MySQLError:
             time.sleep(1)

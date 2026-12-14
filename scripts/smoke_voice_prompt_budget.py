@@ -15,7 +15,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.app import main
-from backend.app.services.realtime_dialog import RealtimeDialogClient
+from backend.app.services.realtime_dialog import RealtimeDialogClient, ASR_END_WINDOW_MS
 
 
 async def run(session_id: str) -> None:
@@ -42,7 +42,7 @@ async def run(session_id: str) -> None:
         for start in range(0, len(pcm), 640):
             await inbox.put({'bytes': pcm[start:start+640]})
             await asyncio.sleep(.02)
-        for _ in range(150):
+        for _ in range((ASR_END_WINDOW_MS + 1500) // 20):
             await inbox.put({'bytes': b'\0' * 640})
             await asyncio.sleep(.02)
 

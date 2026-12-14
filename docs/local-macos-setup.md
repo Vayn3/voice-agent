@@ -35,6 +35,14 @@ MySQL只监听 `127.0.0.1:3306`，数据库 `voiceTA`，本机演示连接账号
 数据目录 `data/mysql`，日志 `data/mysql.log`，均在Git忽略列表内。
 数据库启动时自动建表、建立默认账号并同步Git中的课程种子，不导入旧SQL备份里的学生记录。
 
+本机的 `3306` 已由另一项目占用。如果两套项目同时运行，可用 `3307` 启动课程智能体，继续使用原有 `data/mysql`：
+
+```sh
+VOICE_TA_DB_PORT=3307 \
+VOICE_TA_DATABASE_URL='mysql+pymysql://root:root@127.0.0.1:3307/voiceTA?charset=utf8mb4' \
+python scripts/run_dev.py --skip-install
+```
+
 ## 页面和账号
 
 - 登录：<http://localhost:3000/login>

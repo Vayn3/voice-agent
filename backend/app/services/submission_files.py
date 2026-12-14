@@ -27,6 +27,7 @@ IGNORED_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".next"}
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_FILES = 200
+MAX_ZIP_ENTRIES = 2_000
 MAX_TEXT_CHARS = 1_200_000
 
 
@@ -36,6 +37,11 @@ class SubmissionError(ValueError):
 
 def is_allowed(name: str) -> bool:
     return Path(name).suffix.lower() in ALLOWED_EXTENSIONS or Path(name).name.lower() in TEXT_NAMES
+
+
+def is_macos_metadata(name: str) -> bool:
+    path = PurePosixPath(name.replace("\\", "/"))
+    return ("__MACOSX" in path.parts or path.name == ".DS_Store" or path.name.startswith("._"))
 
 
 def decode_source(data: bytes, name: str) -> str:
@@ -99,6 +105,8 @@ async def collect_submission(files: list[UploadFile], directory: Path) -> tuple[
 
     for upload in files:
         name = (upload.filename or "").replace("\\", "/").split("/")[-1]
+        if is_macos_metadata(name):
+            continue
         if not name or len(name) > 255 or not is_allowed(name):
             raise SubmissionError(f"不支持文件：{name or '无文件名'}。")
         data = await upload.read(MAX_FILE_BYTES + 1)
@@ -110,7 +118,10 @@ async def collect_submission(files: list[UploadFile], directory: Path) -> tuple[
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 members = archive.infolist()
-                if len(members) > MAX_FILES + 50:
+                # Finder ZIPs can have one AppleDouble sidecar per real file.
+                # Those do not consume the 200-material quota, but cap all ZIP
+                # entries and all expanded bytes to keep resource bounds intact.
+                if len(members) > MAX_ZIP_ENTRIES or sum(not is_macos_metadata(m.filename) for m in members) > MAX_FILES + 50:
                     raise SubmissionError("ZIP条目过多，请去掉依赖和构建产物。")
                 if sum(m.file_size for m in members) + total > MAX_TOTAL_BYTES:
                     raise SubmissionError("ZIP展开后超过40MB。")
@@ -122,6 +133,8 @@ async def collect_submission(files: list[UploadFile], directory: Path) -> tuple[
                         continue
                     if member.file_size > MAX_FILE_BYTES:
                         raise SubmissionError(f"ZIP内 {safe_name} 超过20MB。")
+                    if is_macos_metadata(safe_name):
+                        continue
                     if any(p in IGNORED_DIRS for p in PurePosixPath(safe_name).parts):
                         raise SubmissionError("ZIP包含依赖目录或Git目录，请移除后重新提交，避免遗漏源码。")
                     add(f"{name}/{safe_name}", archive.read(member), archived=True)

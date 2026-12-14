@@ -90,7 +90,10 @@ class BatchEvaluationTests(unittest.TestCase):
         with patch.object(main, "analyze_report_file", side_effect=AssertionError("不得重复分析")):
             first, second = self.fork(source), self.fork(source)
         self.assertNotEqual(first.id, second.id)
-        self.assertEqual(first.result["question_plan"], source.result["question_plan"])
+        self.assertEqual(first.result["question_plan"][1:], source.result["question_plan"])
+        self.assertNotEqual(first.result['question_plan'][-1]['reflection_follow_up'],
+                            second.result['question_plan'][-1]['reflection_follow_up'])
+        self.assertEqual(first.result["question_plan"][0]["interview_focus"], "classroom_check")
         for child in [first, second]:
             self.assertEqual(child.source_analysis_id, source.id)
             self.assertEqual(child.round_state, "ready")
@@ -105,6 +108,34 @@ class BatchEvaluationTests(unittest.TestCase):
         self.assertEqual([item.id for item in main.store.list()], [source.id])
         self.assertEqual(main.store.course_submission_count("COMP2026"), 1)
 
+    def test_catalog_upgrades_all_source_plans_preserves_historical_rounds_and_new_forks_reuse(self):
+        from backend.app.course_catalog import seed_courses
+        from test_compiler_progress import SPEC, submission
+        from backend.app.services.assessment import validate_analysis
+        old_spec = dict(SPEC, interview=dict(SPEC['interview'], plan_version=10))
+        first,second=self.analysis('学生甲'),self.analysis('学生乙')
+        for source in [first,second]:
+            main.store.update_result(source.id, validate_analysis(submission(4), old_spec, 'all'))
+        historical=self.fork(main.store.get(first.id))
+        record=main.store.add_qa_record(historical.id,'原问题','原回答',None)
+        before=main.store.get(historical.id).model_dump(mode='json')
+        with patch('openai.OpenAI',side_effect=AssertionError('升级不得调用模型')):
+            seed_courses()
+            seed_courses()
+        self.assertEqual(main.store.get(historical.id).model_dump(mode='json'),before)
+        self.assertEqual([r.id for r in main.store.list_qa_records(historical.id)],[record.id])
+        for source in [first,second]:
+            upgraded=main.store.get(source.id)
+            self.assertEqual(upgraded.result['interview_policy']['plan_version'],11)
+            self.assertEqual(len(upgraded.result['question_plan']),4)
+            fresh=self.fork(upgraded)
+            report_plan = fresh.result['question_plan'][1:]
+            expected_plan = copy.deepcopy(upgraded.result['question_plan'])
+            expected_plan[-1]['reflection_follow_up'] = report_plan[-1]['reflection_follow_up']
+            self.assertEqual(report_plan, expected_plan)
+            self.assertEqual(fresh.round_state,'ready')
+            self.assertEqual(main.store.list_qa_records(fresh.id),[])
+
     def test_forking_a_round_resolves_original_analysis_and_cannot_claim_same_round_twice(self):
         source = self.analysis()
         first = self.fork(source)
@@ -113,6 +144,71 @@ class BatchEvaluationTests(unittest.TestCase):
         self.assertTrue(main.store.claim_interview(first.id))
         self.assertFalse(main.store.claim_interview(first.id))
         self.assertTrue(main.store.claim_interview(second.id))
+
+    def test_each_round_saves_its_random_classroom_question_and_archive_keeps_source(self):
+        from backend.app.services.classroom_bank import load_bank
+        bank = load_bank()
+        choices = [(bank['chapters'][0], bank['chapters'][0]['questions'][0]),
+                   (bank['chapters'][-1], bank['chapters'][-1]['questions'][-1])]
+        source = self.analysis()
+        original = copy.deepcopy(source.result)
+        with patch('backend.app.services.classroom_bank.secrets.choice', side_effect=choices) as draw:
+            first, second = self.fork(source), self.fork(source)
+            reloaded = self.client.get(f'/api/sessions/{first.id}').json()['result']
+        self.assertEqual(draw.call_count, 2)
+        self.assertEqual(reloaded['classroom_check']['question_id'], 'ppt_ch02_01')
+        self.assertEqual(main.store.get(second.id).result['classroom_check']['question_id'], 'ppt_ch09_02')
+        self.assertEqual(main.store.get(source.id).result, original)
+        q = first.result['question_plan'][0]
+        record = main.store.add_qa_record(first.id, q['question'], '一种是最后的符号，一种还可以按规则继续替换', None)
+        main.store.patch_evaluation(first.id, {'interview_evidence': [dict(record_id=record.id,
+            question_id=q['id'], category='theory', kind='main', assistance='none')]})
+        saved = self.client.post(f'/api/sessions/{first.id}/markdown')
+        self.assertEqual(saved.status_code, 200)
+        content = evaluation_archive.archive_path(first).read_text()
+        for text in ['课堂知识检查', q['classroom_context']['source_file'], '参考要点', record.answer]:
+            self.assertIn(text, content)
+        self.assertEqual(len([line for line in content.splitlines() if line.startswith('## ')]), 4)
+
+    def test_classroom_cycle_uses_saved_draws_across_students_and_store_instances(self):
+        from datetime import datetime
+        from backend.app.store import MySQLStore
+        sources = [self.analysis('学生甲'), self.analysis('学生乙')]
+        session_model = main.ReportSession
+        # Simulate MySQL second-precision timestamps: random UUID order is not
+        # the actual draw order, especially at the 12/13 cycle boundary.
+        def same_second(**kwargs):
+            return session_model(**kwargs, created_at=datetime(2026, 11, 2, 0, 0, 0))
+        draws = []
+        for index in range(24):
+            with patch.object(main, 'ReportSession', side_effect=same_second):
+                if index == 6:
+                    # Selection has no in-memory random bag to lose on restart.
+                    with patch.object(main, 'store', MySQLStore()):
+                        child = self.fork(sources[index % 2])
+                else:
+                    child = self.fork(sources[index % 2])
+            draws.append(child.result['classroom_check']['question_id'])
+            self.assertEqual(child.result['classroom_check']['draw_sequence'], index + 1)
+            self.assertEqual(main.store.get(child.id).result['question_plan'][0]['id'], draws[-1])
+        self.assertEqual(len(set(draws[:12])), 12)
+        self.assertEqual(len(set(draws[12:])), 12)
+        self.assertTrue(all(a != b for a,b in zip(draws, draws[1:])))
+
+    def test_classroom_history_does_not_sort_source_json_in_mysql(self):
+        from sqlalchemy import event
+        source = self.analysis()
+        statements = []
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+        event.listen(self.engine, 'before_cursor_execute', capture)
+        try:
+            self.fork(source)
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', capture)
+        queries = [sql for sql in statements if 'FROM reports' in sql and 'JSON_EXTRACT' in sql]
+        self.assertTrue(queries)
+        self.assertTrue(all('ORDER BY' not in sql for sql in queries))
 
     def test_archive_is_opt_in_and_each_round_uses_a_separate_file(self):
         source = self.analysis()
@@ -125,7 +221,10 @@ class BatchEvaluationTests(unittest.TestCase):
         first_path = evaluation_archive.archive_path(first)
         content = first_path.read_text()
         self.assertIn("第一轮的独立回答", content)
-        self.assertIn("完整结构化分析", content)
+        self.assertEqual([line for line in content.splitlines() if line.startswith('## ')],
+                         ['## 作业分析','## 原始问答记录','## 问答点评','## 总体总结分析'])
+        self.assertNotIn('```json',content)
+        self.assertNotIn('完整结构化分析',content)
         self.assertIn("尚未生成本轮总结评分", content)
         self.assertEqual(self.client.get(f"/api/sessions/{first.id}/markdown").status_code, 200)
         self.assertFalse(evaluation_archive.archive_path(second).exists())
@@ -152,6 +251,33 @@ class BatchEvaluationTests(unittest.TestCase):
         self.assertNotIn("第二轮回答", evaluation_archive.archive_path(first).read_text())
         self.assertNotIn("final_assessment", main.store.get(second.id).result)
         self.assertEqual(main.store.get(source.id).result, source.result)
+
+    def test_readable_archive_has_four_parts_actual_dialogue_feedback_and_no_json_appendix(self):
+        source=self.analysis()
+        child=self.fork(source)
+        q=child.result['question_plan'][0]
+        record=main.store.add_qa_record(child.id,'你为什么这样设计？','我用样例检查了处理顺序',None)
+        main.store.patch_evaluation(child.id,dict(
+            voice_transcript=[dict(role='teacher',text='你为什么这样设计？'),dict(role='student',text=record.answer),
+                              dict(role='teacher',text='你还可以怎样检验？')],
+            interview_evidence=[dict(record_id=record.id,question_id=q['id'],category=q['category'],kind='main',assistance='none')],
+            voice_interview=dict(teaching_feedback=[dict(question_id=q['id'],feedback='已说明检查顺序，但边界输入还需要核对。')]),
+            final_assessment=dict(final_score=81,summary='能够解释主要思路，验证范围仍需补充。',
+                theory=dict(score=80,rationale='能联系自己的处理流程解释作用'),
+                code_familiarity=dict(score=82,rationale='能说明样例与预期结果'),
+                reflection=dict(score=None,rationale='尚未考察，不能凭技术回答推断'),
+                strengths=['主要流程清楚'],weaknesses=['边界证据不足'],improvements=['补充异常输入对照测试'])))
+        updated=main.store.get(child.id)
+        before=copy.deepcopy(updated.result)
+        content=evaluation_archive.render_markdown(updated,[record.model_dump(mode='json')])
+        self.assertEqual(updated.result,before)
+        self.assertEqual([line for line in content.splitlines() if line.startswith('## ')],
+                         ['## 作业分析','## 原始问答记录','## 问答点评','## 总体总结分析'])
+        for text in [record.answer,'你还可以怎样检验？','边界输入还需要核对','81','补充异常输入对照测试','未考察']:
+            self.assertIn(text,content)
+        self.assertNotIn('```json',content)
+        self.assertNotIn('"question_plan"',content)
+        self.assertNotIn('"final_assessment"',content)
 
     def test_summary_failure_preserves_transcript_and_archive_instead_of_faking_a_score(self):
         source = self.analysis()

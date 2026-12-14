@@ -65,7 +65,9 @@ class PromptContextTests(unittest.TestCase):
         self.assertNotIn('oral_focus', json.dumps(result))
 
     def test_summary_uses_real_dimension_ids_and_does_not_require_old_file_reviews(self):
+        from backend.app.services.classroom_bank import with_classroom_question
         analysis = validate_analysis(submission(1), SPEC, 'all')
+        analysis = with_classroom_question(analysis)
         q = next(q for q in analysis['question_plan'] if q['category'] == 'theory')
         records = [dict(id='theory_real_id', question=q['question'], answer='这是我的实际回答')]
         analysis['interview_evidence'] = [dict(record_id='theory_real_id', question_id=q['id'], category='theory')]
@@ -91,7 +93,7 @@ class PromptContextTests(unittest.TestCase):
         evidence = coaching_evidence(q, {})
         prompt = build_coaching_prompt(question=q, evidence=evidence, interactions=1, must_advance=False)
         self.assertEqual(prompt.count('ACTUAL_DESIGN'), 1)
-        self.assertIn('自由选择', prompt)
+        self.assertIn('根据学生的真实回答决定怎么接话', prompt)
         self.assertIn('无唯一答案', prompt)
         self.assertIn('具体样例', prompt)
         self.assertNotIn('REPEATED_PARAPHRASE', prompt)
@@ -105,7 +107,7 @@ class PromptContextTests(unittest.TestCase):
         data = submission(3)
         data['question_plan'] = []
         analysis = validate_analysis(data, SPEC, 'all')
-        self.assertEqual(len(analysis['question_plan']), 16)
+        self.assertEqual(len(analysis['question_plan']), 3)
         self.assertEqual(analysis['stage_progress']['baseline_score'], 90)
 
     def test_recorded_coverage_keeps_unknown_answers_and_rejects_cross_question_reuse(self):

@@ -4,6 +4,7 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { RequireRole } from "@/app/RequireRole";
 import { CourseRequirements, FinalScore, LabAssessment } from "@/app/LabAssessment";
+import { WellbeingDemo, WELLBEING_MODE } from "@/app/WellbeingDemo";
 import { createCourse, getCourse, getSession, listCourses, listQARecords } from "@/lib/api";
 import type { AnalysisResponse, CourseDetail, CourseSummary, QARecord, SessionSummary, User } from "@/types/api";
 
@@ -182,6 +183,7 @@ function TeacherCourses({
   onSelectCourse: (courseId: string) => void;
   onInspectSubmission: (submission: SessionSummary) => Promise<void>;
 }) {
+  const wellbeingCourse = selectedCourse?.assignment_spec?.evaluation_mode === WELLBEING_MODE;
   return (
     <div className="teacher-grid">
       <section className="panel flat">
@@ -203,7 +205,9 @@ function TeacherCourses({
                 <strong>{course.name}</strong>
                 <span>{course.assignment_name}</span>
                 <span>
-                  {course.student_count} 名学生，{course.analyzed_count} 份报告已分析，{course.summarized_count} 份已生成问答总结
+                  {course.student_count} 名学生{course.assignment_spec?.evaluation_mode === WELLBEING_MODE
+                    ? " · 情景问答练习"
+                    : `，${course.analyzed_count} 份报告已分析，${course.summarized_count} 份已生成问答总结`}
                 </span>
                 <code>课程码：{course.id}</code>
               </button>
@@ -226,15 +230,15 @@ function TeacherCourses({
             </div>
             <div className="metric-row">
               <div><strong>{selectedCourse.student_count}</strong><span>加入学生</span></div>
-              <div><strong>{selectedCourse.analyzed_count}</strong><span>报告已分析</span></div>
-              <div><strong>{selectedCourse.summarized_count}</strong><span>已生成总结</span></div>
+              {!wellbeingCourse && <div><strong>{selectedCourse.analyzed_count}</strong><span>报告已分析</span></div>}
+              {!wellbeingCourse && <div><strong>{selectedCourse.summarized_count}</strong><span>已生成总结</span></div>}
             </div>
             <div className="brief-item">
               <strong>作业：</strong>{selectedCourse.assignment_name}
             </div>
             <div className="brief-item">
               <strong>要求：</strong>
-              <CourseRequirements course={selectedCourse} />
+              {wellbeingCourse ? <p>{selectedCourse.assignment_requirements}</p> : <CourseRequirements course={selectedCourse} />}
             </div>
           </div>
         ) : (
@@ -244,9 +248,11 @@ function TeacherCourses({
 
       <section className="panel flat full">
         <div className="panel-head">
-          <h2>学生提交</h2>
+          <h2>{wellbeingCourse ? "课堂练习预览" : "学生提交"}</h2>
         </div>
-        {detail?.submissions.length ? (
+        {wellbeingCourse && selectedCourse ? (
+          <WellbeingDemo key={selectedCourse.id} courseId={selectedCourse.id} />
+        ) : detail?.submissions.length ? (
           <div className="submission-grid">
             <div className="list-stack">
               {detail.submissions.map((submission) => (
@@ -310,7 +316,7 @@ function ReportPreview({ report }: { report: AnalysisResponse | null }) {
   const questionStrategy = [
     "按问题优先级依次提问，一次只提出一个问题，等待学生回答后再进入下一步。",
     maxFollowUps !== null ? `回答不充分时，每个问题最多追问 ${maxFollowUps} 次。` : "",
-    result?.coverage_threshold?.follow_ups_count_as_main === false ? "每阶段5–6个逻辑主问题，每题围绕学生回答互动2–3轮；延伸交流不占主问题名额。" : "",
+    result?.coverage_threshold?.follow_ups_count_as_main === false ? "围绕实际回答交流；讲清楚即可换题，不清楚再引导。延伸不占主问题名额，数量与轮数以本轮保存的规则为准。" : "",
     highPriorityRequired === true ? "高优先级问题需要覆盖完成后，再判断是否可以结束问答。" : "",
     doneRule ? `结束判断：${doneRule}` : ""
   ].filter(Boolean);

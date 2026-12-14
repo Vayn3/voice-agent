@@ -31,16 +31,50 @@ def submission(completed=3, score=60):
 
 
 def defense(analysis, theory=80, familiarity=80, reflection=80, answer='结合函数和测试说明了自己的实现'):
+    from backend.app.services.classroom_bank import with_classroom_question
+    analysis.update(with_classroom_question(analysis))
     plan=analysis['question_plan']
     records=[dict(id=f'r{i}', question=q['question'], answer=answer) for i,q in enumerate(plan)]
+    reflection_record=dict(id='r_reflection',question=plan[-1]['reflection_follow_up'],answer=answer)
+    events=[dict(record_id=r['id'],question_id=q['id'],category=q['category'],kind='main',assistance='none',answer=answer)
+            for q,r in zip(plan,records)]
+    events.append(dict(record_id=reflection_record['id'],question_id=plan[-1]['id'],category='ai_experience',kind='dialogue',assistance='none',answer=answer))
+    analysis['interview_evidence']=events
     component=lambda score: dict(score=score, rationale='具体证据', evidence=[records[0]['id']])
     data=dict(summary='测试评价', strengths=[], weaknesses=[], improvements=[], familiarity='基本熟悉', familiarity_rationale='依据回答',
         assignment=component(100), oral_defense=component(100),
-        reflection=dict(score=reflection, rationale='实际反思回答', evidence=[records[-1]['id']]),
+        reflection=dict(score=reflection, rationale='实际反思回答', evidence=[reflection_record['id']]),
         theory=dict(score=theory,rationale='理论回答',evidence=[next(r['id'] for q,r in zip(plan,records) if q['category']=='theory')]),
         code_familiarity=dict(score=familiarity,rationale='流程测试回答',evidence=[next(r['id'] for q,r in zip(plan,records) if q['category']=='implementation')]),
         question_coverage=[dict(question_id=q['id'], answered=True, record_ids=[r['id']]) for q,r in zip(plan,records)])
+    data['question_coverage'][-1]['record_ids'].append(reflection_record['id'])
+    records.append(reflection_record)
     return data,records
+
+
+def version_six_analysis(completed=4):
+    from backend.app.services.report_interview import plan_fingerprint,context_for,_candidate
+    from backend.app.services.assessment import Question,render_choice
+    from backend.app.services.compiler_questions import ai_question,main_question
+    result=validate_analysis(submission(completed),SPEC,'all')
+    result['interview_policy']=dict(result['interview_policy'],plan_version=6)
+    old=[]
+    for stage in result['stage_assessments'][:completed]:
+        task=stage['tasks'][0]
+        for index,focus in enumerate(['strength','design','gap','improvement','theory']):
+            q=Question(id=f"report_{stage['stage_id']}_{index+1}",stage_id=stage['stage_id'],stage_name=stage['stage_name'],
+                category='theory' if focus=='theory' else 'implementation',
+                **_candidate(context_for(result,task,focus),focus,choice=index%2==0,seed=index)).model_dump()
+            q['follow_up_when_insufficient']=[render_choice(c) for c in q['guidance_choices']]
+            old.append(q)
+    if completed:
+        stage=result['stage_assessments'][completed-1]
+        old.append(Question(id='ai_reflection',stage_id=stage['stage_id'],stage_name=stage['stage_name'],
+            focus='AI使用与反思',interview_focus='ai_reflection',**main_question(ai_question(),choice=False)).model_dump())
+    result['question_plan']=old
+    result['_interview_plan_generation']=dict(version=6,status='model',source_fingerprint=plan_fingerprint(old),
+        manual_curated_ids=[q['id'] for q in old])
+    return result
 
 
 class CompilerProgressTests(unittest.TestCase):
@@ -73,13 +107,36 @@ class CompilerProgressTests(unittest.TestCase):
     def test_single_submission_always_evaluates_all_four_phases(self):
         self.assertEqual(len(validate_analysis(submission(3),SPEC,'phase1')['stage_assessments']),4)
 
+    def test_later_report_claims_and_orphan_target_do_not_expand_two_completed_stages(self):
+        data=submission(2)
+        data['stage_assessments'][2]['tasks'][0].update(status='insufficient_evidence',score=0,
+            implementation_details='报告描述计划实现中间代码，尚无源码验证。',evidence=['report.md:阶段三'])
+        data['stage_assessments'][3]=submission(4)['stage_assessments'][3]
+        result=validate_analysis(data,SPEC,'all')
+        self.assertEqual(result['stage_progress']['stage_index'],2)
+        self.assertEqual(len(result['question_plan']),2)
+        self.assertEqual({q['stage_id'] for q in result['question_plan']},{'phase1','phase2'})
+
+    def test_version_seven_cache_simplifies_without_reanalyzing_files(self):
+        from backend.app.services.report_interview import refine_report_plan
+        old=version_six_analysis()
+        old['question_plan']=[q for q in old['question_plan'] if q['interview_focus']!='strength']
+        old['interview_policy']['plan_version']=7
+        with patch('openai.OpenAI',side_effect=AssertionError('不得调用模型')):
+            new=migrate_analysis(old,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='旧规则')
+            self.assertIs(refine_report_plan(new,SystemConfigIn(dashscope_api_key='test-only')),new)
+        self.assertEqual(len(old['question_plan']),17)
+        self.assertEqual(len(new['question_plan']),4)
+        self.assertEqual(new['_interview_plan_generation']['source_plan_version'],7)
+        self.assertNotIn('ai_reflection',{q['id'] for q in new['question_plan']})
+
     def test_partial_lexer_does_not_trigger_questions_about_unimplemented_parser(self):
         data=submission(0)
         task=data['stage_assessments'][0]['tasks'][0]
         task.update(status='partial',score=80,evidence=['lex.l:L1'],verification_questions=['你的记号是如何输出的？'])
         data['question_plan'][0].update(task_id='p1-lexer',question='解释语法树如何连接？')
         result=validate_analysis(data,SPEC,'all')
-        self.assertIn('词法分析',result['question_plan'][0]['question'])
+        self.assertIn('名字和数字',result['question_plan'][0]['question'])
         self.assertTrue(all(q['task_id'] in {'p1-lexer',''} for q in result['question_plan']))
         self.assertNotIn('语法树',''.join(q['question'] for q in result['question_plan']))
 
@@ -88,17 +145,25 @@ class CompilerProgressTests(unittest.TestCase):
         data['stage_assessments'][0]['tasks'][0].update(status='partial',score=80,evidence=['lex.l:L1'],
             verification_questions=['当前printf输出格式如何转换为Yacc/Bison的Token类型和yylval？'])
         result=validate_analysis(data,SPEC,'all')
-        self.assertIn('词法分析',result['question_plan'][0]['question'])
+        self.assertIn('名字和数字',result['question_plan'][0]['question'])
         self.assertNotIn('yylval',''.join(q['question'] for q in result['question_plan']))
 
-    def test_each_evidenced_stage_has_five_or_six_logic_mains_and_choices(self):
+    def test_completed_stage_counts_are_one_each_with_embedded_reflection(self):
         for complete in [1,2,3,4]:
             result=validate_analysis(submission(complete),SPEC,'all');plan=result['question_plan']
-            self.assertEqual(len(plan),complete*5+1)
+            self.assertEqual(len(plan),complete)
             for stage in SPEC['stages'][:complete]:
-                count=sum(q['stage_id']==stage['id'] for q in plan)
-                self.assertIn(count,[5,6])
-            self.assertTrue({'theory','ai_experience'}.issubset({q['category'] for q in plan}))
+                count=sum(q['stage_id']==stage['id'] and q['category']!='ai_experience' for q in plan)
+                self.assertEqual(count,1)
+            self.assertEqual(sum(q['category']=='ai_experience' for q in plan),0)
+            self.assertTrue(plan[-1]['reflection_follow_up'])
+            self.assertEqual(sum(bool(q.get('reflection_follow_up')) for q in plan),1)
+            from backend.app.services.assessment import compiler_coverage_threshold
+            coverage=compiler_coverage_threshold(plan,SPEC)
+            self.assertEqual(coverage['main_questions_per_stage_max'],1)
+            self.assertEqual(coverage['classroom_questions'],1)
+            self.assertEqual(coverage['global_reflection_questions'],0)
+            self.assertNotIn('theory',{q['category'] for q in plan})
             self.assertTrue(all(2<=len(q['guidance_choices'])<=3 for q in plan))
             self.assertTrue(all(len(cue['options'])==2 for q in plan for cue in q['guidance_choices']))
             self.assertTrue(all('函数' not in q['question'] and '行号' not in q['question'] for q in plan))
@@ -115,11 +180,11 @@ class CompilerProgressTests(unittest.TestCase):
         for data in cases:
             plan=validate_analysis(data,SPEC,'all')['question_plan']
             choices=[q for q in plan if q['question_type']=='choice']
-            self.assertLessEqual(abs(len(choices)-(len(plan)-len(choices))),1)
+            self.assertLessEqual(abs(len(choices)-(len(plan)-len(choices))),2)
             for sid in {q['stage_id'] for q in plan}:
                 stage=[q for q in plan if q['stage_id']==sid]
-                self.assertIn(len(stage),[5,6])
-                self.assertTrue(all(a['question_type']!=b['question_type'] for a,b in zip(stage,stage[1:])))
+                if not stage[0].get('stage_id'):continue
+                self.assertEqual(len(stage),1)
                 self.assertNotIn('你怎样理解当前',''.join(q['question'] for q in stage))
             for q in choices:
                 self.assertGreaterEqual(len(q['options']),2)
@@ -133,7 +198,7 @@ class CompilerProgressTests(unittest.TestCase):
         analysis['interview_evidence']=[dict(record_id=rid,question_id=analysis['question_plan'][index]['id'],
                                             category='theory',kind='main',answer=records[0]['answer'])]
         for i,item in enumerate(data['question_coverage']):
-            if i!=index:item.update(answered=False,record_ids=[])
+            item.update(answered=i==index,record_ids=[rid] if i==index else [])
         for reflection in [dict(score=0,rationale='还没问到',evidence=[]),
                            dict(score=40,rationale='根据技术题表现推测反思能力',evidence=[rid])]:
             data['reflection']=reflection
@@ -155,9 +220,9 @@ class CompilerProgressTests(unittest.TestCase):
     def test_choice_recognition_is_capped_without_inflating_independent_mastery(self):
         analysis=validate_analysis(submission(1),SPEC,'all');data,records=defense(analysis,100,100,100)
         events=[]
-        for q,r in zip(analysis['question_plan'],records):
+        for event,r in zip(analysis['interview_evidence'],records):
             r['answer']='我选第一项'
-            events.append(dict(record_id=r['id'],question_id=q['id'],category=q['category'],kind='main',
+            events.append(dict(record_id=r['id'],question_id=event['question_id'],category=event['category'],kind='main',
                 question_type='choice',options=['先识别记号再交给后续环节处理','直接执行并输出最终结果'],
                 answer=r['answer'],choice_correct=True,understanding='clear',understanding_source='model'))
         analysis['interview_evidence']=events
@@ -203,15 +268,16 @@ class CompilerProgressTests(unittest.TestCase):
                 analysis=validate_analysis(submission(2),SPEC,'all')
                 data,records=defense(analysis,100,100,100,answer='我不知道')
                 events=[]
-                for index,q in enumerate(analysis['question_plan']):
-                    main_record=records[index]
+                for index,event in enumerate(list(analysis['interview_evidence'])):
+                    q=next(q for q in analysis['question_plan'] if q['id']==event['question_id'])
+                    main_record=next(r for r in records if r['id']==event['record_id'])
                     hint=dict(id=f'h{index}',question=q['follow_up_when_insufficient'][0],
                               answer='我选择这一项，因为需要先看输入的内容再核对处理结果' if explanation else 'A')
                     records.append(hint)
-                    data['question_coverage'][index]['record_ids'].append(hint['id'])
-                    events.extend([dict(record_id=main_record['id'],question_id=q['id'],category=q['category'],
+                    next(c for c in data['question_coverage'] if c['question_id']==q['id'])['record_ids'].append(hint['id'])
+                    events.extend([dict(record_id=main_record['id'],question_id=q['id'],category=event['category'],
                         kind='main',guidance_level=0,answer=main_record['answer']),
-                        dict(record_id=hint['id'],question_id=q['id'],category=q['category'],kind='hint',
+                        dict(record_id=hint['id'],question_id=q['id'],category=event['category'],kind='hint',
                              guidance_level=1,choice_correct=correct,answer=hint['answer'])])
                 analysis['interview_evidence']=events
                 grade=finalize_assessment(data,analysis['question_plan'],records,'当前项目',analysis=analysis)
@@ -231,20 +297,60 @@ class CompilerProgressTests(unittest.TestCase):
         old['final_assessment']={'final_score':45,'status':'final'}
         updated=migrate_analysis(old,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='旧规则')
         self.assertEqual(updated['final_assessment']['final_score'],45)
-        self.assertEqual(len(updated['question_plan']),11)
-        self.assertEqual(updated['coverage_threshold']['max_main_questions'],11)
+        self.assertEqual(len(updated['question_plan']),2)
+        self.assertEqual(updated['coverage_threshold']['max_main_questions'],2)
         self.assertTrue(updated['interview_policy_updated'])
         self.assertEqual(updated['previous_interviews'][0]['final_assessment']['final_score'],45)
         self.assertIs(migrate_analysis(updated,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='新规则'),updated)
 
+    def test_simpler_questions_keep_verified_evidence_grade_and_cached_plan(self):
+        from backend.app.services.report_interview import refine_report_plan
+        old=version_six_analysis()
+        design=next(q for q in old['question_plan'] if q['interview_focus']=='design')
+        design['question']='你为什么决定先把整数这一条编译链路做完整？'
+        design['report_context']['report_summary']='人工核实：任务书允许明确说明整型范围限制。'
+        old['file_reviews']=[dict(file='original.c',findings=[dict(evidence=['完整原始证据'])])]
+        old['final_assessment']={'final_score':95,'status':'final'}
+        old['interview_evidence']=[dict(question_id=old['question_plan'][0]['id'],record_id='existing-answer')]
+        before=copy.deepcopy(old)
+        with patch('openai.OpenAI',side_effect=AssertionError('不得重新调用模型')):
+            updated=migrate_analysis(old,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='旧规则')
+            self.assertIs(refine_report_plan(updated,SystemConfigIn(dashscope_api_key='test-only')),updated)
+        self.assertEqual(old,before)
+        self.assertEqual(len(updated['question_plan']),4)
+        for key in ['file_reviews','stage_assessments','stage_progress','final_assessment','interview_evidence']:
+            self.assertEqual(updated[key],old[key])
+        from backend.app.services.method_questions import CODE_DETAIL
+        retained={q['id']:q for q in updated['question_plan']}
+        for q in retained.values():
+            self.assertLessEqual(len(q['question']),65)
+            self.assertFalse(CODE_DETAIL.search(q['question']))
+            self.assertTrue(q['learning_goal'])
+        self.assertEqual(retained[design['id']]['report_context']['report_summary'],design['report_context']['report_summary'])
+        self.assertNotEqual(retained[design['id']]['question'],design['question'])
+        self.assertEqual(updated['previous_interviews'][0]['question_plan'],old['question_plan'])
+        self.assertEqual(updated['_interview_plan_generation']['version'],11)
+        self.assertEqual(updated['_interview_plan_generation']['previous_manual_curated_ids'],old['_interview_plan_generation']['manual_curated_ids'])
+        self.assertEqual(len(updated['_interview_plan_generation']['removed_question_ids']),17)
+        self.assertIs(migrate_analysis(updated,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='新规则'),updated)
+
+    def test_malformed_old_topics_rebuild_from_saved_evidence(self):
+        old=version_six_analysis(2)
+        old['question_plan'][0]['interview_focus']='design'
+        with patch('openai.OpenAI',side_effect=AssertionError('不得重新调用模型')):
+            updated=migrate_analysis(old,SPEC,course_name='编译',previous_spec=SPEC,previous_stage='all',previous_requirements='旧规则')
+        self.assertEqual(len(updated['question_plan']),2)
+        self.assertEqual(updated['stage_assessments'],old['stage_assessments'])
+        self.assertEqual({q['stage_id'] for q in updated['question_plan']},{'phase1','phase2'})
+
     def test_prompts_exclude_infinite_remediation_and_seven_stage_policy(self):
         analysis=validate_analysis(submission(3),SPEC,'all')
         prompt=build_realtime_system_prompt(build_voice_prompt(analysis),analysis['question_plan'])
-        self.assertIn('5至6个主问题',prompt)
-        self.assertIn('最多3轮延伸',prompt)
+        self.assertIn('1个作业主问题',prompt)
+        self.assertIn('最多2轮延伸',prompt)
         self.assertIn('不计入主问题',prompt)
         self.assertNotIn('最多10问',prompt)
-        self.assertIn('帮助学生发现遗漏',prompt)
+        self.assertIn('顺着实际回答回应疑问',prompt)
         self.assertNotIn('最多追问两次',prompt)
         self.assertNotIn('四类反思问题',prompt)
         review=build_report_analysis_prompt(student_name='测试',course_name='编译',assignment_name='编译器',assignment_spec=SPEC)
@@ -267,6 +373,18 @@ class CompilerProgressTests(unittest.TestCase):
 
 
 class InterviewLimitTests(unittest.IsolatedAsyncioTestCase):
+    def test_progress_has_no_extra_main_after_one_each(self):
+        plan=validate_analysis(submission(4),SPEC,'all')['question_plan']
+        interview=PlannedInterview(plan)
+        interview.index=0
+        interview._issue_main()
+        self.assertEqual(interview.progress()['stage_main_questions'],1)
+        interview.index=3
+        interview._issue_main()
+        self.assertEqual(interview.progress()['stage_main_questions'],1)
+        self.assertEqual(interview.progress()['stage_main_questions_asked'],1)
+        self.assertEqual(interview.progress()['total_main_questions'],4)
+
     def test_unknown_uses_two_or_three_choices_and_main_count_never_truncates_at_ten(self):
         plan=validate_analysis(submission(4),SPEC,'all')['question_plan']
         interview=PlannedInterview(plan)
@@ -275,17 +393,17 @@ class InterviewLimitTests(unittest.IsolatedAsyncioTestCase):
             question=interview.answer('这个我不太了解')
             if question is None:break
             issued.append(question)
-        self.assertEqual(interview.main_questions_asked,21)
+        self.assertEqual(interview.main_questions_asked,4)
         self.assertEqual(interview.follow_up_questions_asked,sum(len(q['guidance_choices']) for q in plan))
         self.assertEqual(interview.questions_asked,len(issued))
-        self.assertEqual(sum(e['kind']=='main' for e in interview.answer_events),21)
-        self.assertEqual(interview.progress()['total_main_questions'],21)
+        self.assertEqual(sum(e['kind']=='main' for e in interview.answer_events),4)
+        self.assertEqual(interview.progress()['total_main_questions'],4)
         self.assertLessEqual(max(e['guidance_level'] for e in interview.answer_events),3)
         hints=[text for text in issued if '选择题提示' in text]
         self.assertTrue(all('A，' in text and 'B，' in text for text in hints))
 
     def test_correct_choice_is_recorded_as_guided_and_does_not_spend_main_budget(self):
-        plan=validate_analysis(submission(1),SPEC,'all')['question_plan']
+        plan=validate_analysis(submission(2),SPEC,'all')['question_plan']
         interview=PlannedInterview(plan);interview.start()
         interview.answer('这啥意思')
         self.assertEqual(interview.main_questions_asked,1)
@@ -343,6 +461,7 @@ class InterviewLimitTests(unittest.IsolatedAsyncioTestCase):
             receive=AsyncMock(side_effect=responses),finish_session=AsyncMock(),finish_connection=AsyncMock(),close=AsyncMock())
         ws=SimpleNamespace(accept=AsyncMock(),send_json=AsyncMock(),send_bytes=AsyncMock(),close=AsyncMock(),receive=AsyncMock(side_effect=blocked))
         plan=[validate_analysis(submission(1),SPEC,'all')['question_plan'][-1]]
+        plan[0]['guidance_choices']=(plan[0]['guidance_choices']*3)[:3]
         session=SimpleNamespace(status='completed',student_user_id=None,result=dict(question_plan=plan,
             grading_policy={'version':2},interview_policy={'plan_version':3}))
         ids=iter(['main','hint1','hint2','hint3'])

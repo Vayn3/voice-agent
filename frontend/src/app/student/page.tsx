@@ -4,6 +4,7 @@ import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { RequireRole } from "@/app/RequireRole";
 import { CourseRequirements, FinalScore, LabAssessment } from "@/app/LabAssessment";
+import { WellbeingDemo, WELLBEING_MODE } from "@/app/WellbeingDemo";
 import {
   checkConfig,
   createCourseSession,
@@ -250,7 +251,9 @@ function StudentWorkspace({ currentUser }: { currentUser: User }) {
                   >
                     <strong>{item.course.name}</strong>
                     <span>{item.course.assignment_name}</span>
-                    <span>状态：{item.latest_submission ? studentSubmissionStatus(item.latest_submission) : "未提交报告"}</span>
+                    <span>{item.course.assignment_spec?.evaluation_mode === WELLBEING_MODE
+                      ? "情景问答练习"
+                      : `状态：${item.latest_submission ? studentSubmissionStatus(item.latest_submission) : "未提交报告"}`}</span>
                     <code>课程码：{item.course.id}</code>
                   </button>
                 ))}
@@ -264,7 +267,9 @@ function StudentWorkspace({ currentUser }: { currentUser: User }) {
             <div className="panel-head">
               <h2>{selectedCourse ? selectedCourse.name : "课程信息"}</h2>
             </div>
-            {selectedCourse ? (
+            {selectedCourse?.assignment_spec?.evaluation_mode === WELLBEING_MODE ? (
+              <WellbeingDemo key={selectedCourse.id} courseId={selectedCourse.id} />
+            ) : selectedCourse ? (
               <StudentCourseDetail
                 activeResult={activeResult}
                 activeSessionId={activeSessionId}

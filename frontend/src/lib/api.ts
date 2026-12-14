@@ -17,6 +17,11 @@ import type {
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
+export function wellbeingVoiceWebSocketUrl(courseId: string): string {
+  const base = API_BASE.replace(/^http/, "ws");
+  return `${base}/api/courses/${encodeURIComponent(courseId)}/wellbeing-demo/voice-qa`;
+}
+
 export function voiceQAWebSocketUrl(sessionId: string): string {
   const base = API_BASE.replace(/^http/, "ws");
   return `${base}/api/sessions/${sessionId}/voice-qa`;
@@ -221,9 +226,14 @@ export async function listInterviews(analysisId: string): Promise<SessionSummary
   return parseResponse(await fetch(`${API_BASE}/api/sessions/${analysisId}/interviews`, { cache: "no-store" }));
 }
 
-export async function createInterview(analysisId: string, saveMarkdown: boolean): Promise<AnalysisResponse> {
+export async function getCompilerDemo(): Promise<{ analysis_id: string; filename: string }> {
+  return parseResponse(await fetch(`${API_BASE}/api/demos/compiler`, { cache: "no-store" }));
+}
+
+export async function createInterview(analysisId: string, saveMarkdown: boolean, scriptedDemo = false): Promise<AnalysisResponse> {
   return parseResponse(await fetch(`${API_BASE}/api/sessions/${analysisId}/interviews`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ save_markdown: saveMarkdown })
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ save_markdown: saveMarkdown, scripted_demo: scriptedDemo })
   }));
 }
 

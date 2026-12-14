@@ -45,8 +45,8 @@ POLICY = '''
 2. 每阶段核心任务有源码等证据、完成度至少60分时视为基本实现；阶段按编译链路连续确认。完整功能和边界缺项仍逐项展示；未完成后续阶段不参与已完成部分的平均扣分。仅报告声明或写死输出不能认定实现。
 3. 作业基准：阶段一70、阶段二80、阶段三90、阶段四95；前三者上限分别79、89、94，阶段四最高100。尚未基本完成阶段一时，按已有核心证据给0到69分。阶段一、二分值是本次系统设置的默认基准。
 4. 最终分以作业进度基准为起点，按理论掌握、自己代码熟悉度和AI使用反思调整：基准+0.20×(理论分−80)+0.25×(代码熟悉分−80)+0.05×(AI反思分−80)，限制在相应阶段上限和0到100内。代码熟悉分不足40时最高69。80表示基本掌握；不因使用AI本身、口音或课程负面反馈扣分。AI反思看验证、修改和局限意识，不能靠“用了/没用AI”直接加减分。
-5. 答辩围绕该学生报告/作业，每阶段四道题讨论有证据的亮点、自己的设计取舍、不足待核实和改进反思，另有一道相关基本原理题；最后结合具体设计交流AI辅助分工、验证与独立判断。每阶段5至6个主问题，选择题与具体开放题约各半，每题后交流2至3轮，不要求背诵函数名、行号或过细实现。报告声明但缺源码/运行证据的设计允许口头核实，不据此认定实现；材料未提到或明确未实现的阶段不强制考察。主问题单独计数，不再采用合计十问的限制。
-6. 每个主问题后围绕学生实际回答继续2至3轮循循善诱的互动。先回应具体理解，再用小例子、反例、类比或线索帮助发现问题，不因为回答较长就机械说“好的”换题；每轮说两三句并等待回应，不强制选择题。不会时换说法，必要时才给选项。每题最多3轮延伸，要求跳过时提前收束，延伸不计主问题。区分无答案提示的自主解释、获得线索后的回想与复述已教答案，不凭不会或AI使用推断代写。
+5. 每轮先从课件题库随机抽取1道简单问答题，作为课堂知识检查，再进入学生作业问答；课堂题单独记录，不占各阶段主问题数，只支持理论掌握评价，不作为作业实现证据。作业问答只覆盖已确认连续完成的阶段；尚未基本完成阶段一时，仅讨论阶段一已有材料，不向后扩展。四个阶段各1个作业主问题，先聊采用的方法，再按回答澄清理解卡点。完成到阶段一、二、三、四时分别共1、2、3、4个作业主问题，另加开场课堂题1道。AI使用与独立验证反思融入最后一题的延伸，不额外增加主问题。问法通俗、每次只问一件事；少问或不问代码，不考函数、文件、字段、工具语法和算法细节。报告中的疑点只用于发现并核实知识薄弱点，不直接认定学生不会；报告声明不提高完成阶段。作业选择题与开放题约各半。
+6. 学生用自己的话讲清楚后，给具体反馈即可换题，不机械追加追问；只报选项时可让其说一句理由。不清楚时才用小例子、类比或二选一提示，最多2轮延伸。每次一两句短话，先接住回答，再问一个简单小问题；必要时讲清一个基本道理，并给一个可自己完成的小练习。AI反思按轮次更换问法，只问一次，学生答完直接结束。允许明确跳过。区分自主解释、提示后回想与复述已教答案，不凭不会或AI使用推断代写，不假称已补足薄弱点。
 7. 未实际问到的评分维度标记未考察，不以其他问题的表现推断AI反思，不凑问答引用、不给零分或假定掌握。必答或评分证据不足时只给阶段总结，不生成最终分。评分是供教师复核的建议，静态审查不宣称已经运行。头歌提交、报告格式与原任务书的完整功能要求继续保留，选做未实现不扣必做分。
 '''
 
@@ -61,11 +61,15 @@ def build():
                              ceilings=[69,79,89,94,100], reference_score=80, theory_factor=.20,
                              code_familiarity_factor=.25, ai_reflection_factor=.05, low_familiarity_threshold=40,
                              low_familiarity_ceiling=69),
-                interview=dict(main_questions_per_stage_min=5, main_questions_per_stage_max=6,
-                    max_main_questions=24, max_follow_ups_per_question=3, follow_ups_count_as_main=False,
-                    min_dialogue_rounds=2, max_dialogue_rounds=3, feedback_mode='answer_conditioned',
-                    max_total_turns=96, control_mode='adaptive_tts', plan_version=6, question_style='report_centered_socratic',
-                    choice_main_ratio=.5, report_questions_per_stage=4, theory_questions_per_stage=1,
+                interview=dict(main_questions_per_stage_min=1, main_questions_per_stage_max=1,
+                    main_questions_by_stage={'phase1':1,'phase2':1,'phase3':1,'phase4':1},
+                    global_reflection_questions=0, reflection_in_follow_up=True, scope='confirmed_completed_stages',
+                    max_main_questions=4, max_follow_ups_per_question=2, follow_ups_count_as_main=False,
+                    min_dialogue_rounds=0, max_dialogue_rounds=2, feedback_mode='answer_conditioned',
+                    max_total_turns=15, control_mode='adaptive_tts', plan_version=11, question_style='plain_method_learning',
+                    classroom_check=dict(bank_id='compiler-classroom', questions_per_round=1, position='before_report', counts_as_stage_main=False),
+                    choice_main_ratio=.5, report_questions_by_stage={'phase1':1,'phase2':1,'phase3':1,'phase4':1},
+                    theory_questions_by_stage={'phase1':0,'phase2':0,'phase3':0,'phase4':0},
                     report_claims_are_not_verified_implementation=True),
                 submission_mode='auto_detect', semantic_error_minimum=15,
                 global_requirements=['一次提交完整当前版本，自动识别四个编译阶段，不重复计算基础实验',
